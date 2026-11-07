@@ -531,7 +531,9 @@ object VitisModuleFactory {
       // if (name == moduleName) {
 
 
-    val ModuleRegex = s"""(?s)module\\s+$moduleName\\s*\\((.*?)\\);""".r
+    // extractModule returns the text after "module <name>", which starts with
+    // the port list.
+    val ModuleRegex = """(?s)^\s*(?:#\s*\(.*?\)\s*)?\((.*?)\);""".r
 
     // apply the regex on the moduleContent
     val moduleDefinitionMatch = ModuleRegex.findFirstMatchIn(moduleContent)
