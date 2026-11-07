@@ -542,10 +542,13 @@ object VitisModuleFactory {
     // print moduleDefinitionMatch
     println(s"[HLS:HELPERS:483] Module Definition Match: ${moduleDefinitionMatch}")
 
-    is_ap_start = moduleDefinitionMatch.contains("ap_start")
-    is_ap_done = moduleDefinitionMatch.contains("ap_done")
-    is_ap_idle = moduleDefinitionMatch.contains("ap_idle")
-    is_ap_ready = moduleDefinitionMatch.contains("ap_ready")
+    // Option[Match].contains compares the match itself with the string, so it
+    // was always false; test the port list text instead.
+    val portList = moduleDefinitionMatch.map(_.group(1)).getOrElse("")
+    is_ap_start = portList.contains("ap_start")
+    is_ap_done = portList.contains("ap_done")
+    is_ap_idle = portList.contains("ap_idle")
+    is_ap_ready = portList.contains("ap_ready")
       // }
     //}
 
