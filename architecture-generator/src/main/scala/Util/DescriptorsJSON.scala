@@ -80,6 +80,14 @@ object DescriptorJSON {
     )
   implicit val aiePlioSharingGroupDescriptorEncoder: Encoder[AIEPlioSharingGroupDescriptor] = deriveConfiguredEncoder[AIEPlioSharingGroupDescriptor]
 
+  implicit val plioSharingDescriptorDecoder: Decoder[PlioSharingDescriptor] =
+    rejectUnknownFields(
+      "plioSharing entry",
+      Set("ports", "lanes", "creditReturnPort", "fifoWords", "segmentBeats"),
+      deriveConfiguredDecoder[PlioSharingDescriptor]
+    )
+  implicit val plioSharingDescriptorEncoder: Encoder[PlioSharingDescriptor] = deriveConfiguredEncoder[PlioSharingDescriptor]
+
   implicit val sideConfigDecoder: Decoder[SideConfig] = deriveConfiguredDecoder[SideConfig]
   implicit val sideConfigEncoder: Encoder[SideConfig] = deriveConfiguredEncoder[SideConfig]
 

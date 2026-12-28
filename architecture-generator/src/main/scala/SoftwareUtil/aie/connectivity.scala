@@ -62,13 +62,15 @@ object ConnectivityTemplate {
 			outputByPort: Map[String, String]
 	)
 
-	def generateConnectivityCfg(descriptor: FullSysGenDescriptor, projectFolder: String): Unit = {
+	def generateConnectivityCfg(system: FullSysGenDescriptor, projectFolder: String): Unit = {
+		// Streams exist per lane; AXI masters per PE.
+		val descriptor = system.laneView
 		val hardCilkKernelName = s"${descriptor.name}"
 		val hardCilkInstance = s"${hardCilkKernelName}_1"
 		val aieEndpointByTask = buildAieEndpointByTask(descriptor)
 		val helperKernels = buildHelperKernelDefs(descriptor)
 		val streamSplitters = buildStreamSplitterDefs(descriptor, aieEndpointByTask, helperKernels)
-		val hardCilkAxiPortCount = getHardCilkAxiPortCount(descriptor)
+		val hardCilkAxiPortCount = getHardCilkAxiPortCount(system)
 
 		val sectionConnectivity =
 			Seq("[connectivity]") ++
@@ -258,7 +260,7 @@ object ConnectivityTemplate {
 			val packedGroup = descriptor.expandedAiePlioSharingGroups.find { group =>
               group.sourceKind == AiePlioSourceKind.PackedOutput &&
               group.taskName == splitter.taskName && group.portName == splitter.aiePortType &&
-              group.subPEName.toLowerCase.replaceAll("[^a-z0-9_]", "") == splitter.aieEndpointName &&
+              descriptor.aieEndpointName(group.subPEName) == splitter.aieEndpointName &&
               group.peIndices.contains(splitter.peIndex)
             }
             val source = packedGroup.map(g =>

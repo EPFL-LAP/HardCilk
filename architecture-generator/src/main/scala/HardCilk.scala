@@ -145,9 +145,10 @@ class HardCilk(
     }
 
     // PE outputs listed in a task's mergedOutputs arrive on one shared stream.
+    // With lanes, PeIO splits such streams (AieLanePlan), so laneView lists none.
     def mergedGroupOf(port: PortToExport): Option[Int] =
       if (port.isSource) None
-      else fullSysGenDescriptor.taskDescriptors
+      else fullSysGenDescriptor.laneView.taskDescriptors
         .find(_.name == port.pePortDescriptor.parentName)
         .flatMap(_.mergedGroupOf(port.pePortDescriptor.bindPortType))
 
@@ -159,9 +160,9 @@ class HardCilk(
       val subPortDesc = port.subsystemPortDescriptor
       val pePortDesc = port.pePortDescriptor
 
-      val subsystemPort = getPhysicalPort(
+      val subsystemPort = port.physicalPort.getOrElse(getPhysicalPort(
         subPortDesc, scheds, allocs, notifiers, memAllocs, pes, spawnNextWBs, sendArgumentWBs
-      )
+      ))
 
       /**
        * First, handle if directly the port is exported

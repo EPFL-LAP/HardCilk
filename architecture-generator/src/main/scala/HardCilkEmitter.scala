@@ -31,7 +31,7 @@ object HardCilkEmitter extends App {
       // descriptors also affect the AIE graph, so apply that same validation
       // before emitting a packet-switched AIE project.  Descriptors without
       // sharing groups retain the original AIECilk behavior.
-      if (cfg.project_aie_generation && systemDescriptor.aiePlioSharingGroups.nonEmpty) {
+      if (cfg.project_aie_generation && (systemDescriptor.aiePlioSharingGroups.nonEmpty || systemDescriptor.usesLanes)) {
         try {
           systemDescriptor.validate()
         } catch {
@@ -51,7 +51,7 @@ object HardCilkEmitter extends App {
         try {
           systemDescriptor.validate() // <-- EXPLICITLY VALIDATE HERE
 
-          if (systemDescriptor.aiePlioSharingGroups.nonEmpty) {
+          if (systemDescriptor.expandedAiePlioSharingGroups.nonEmpty) {
             val automaticReport = Paths.get(
               cfg.output_dir,
               outputDirName,
@@ -196,6 +196,7 @@ object HardCilkEmitter extends App {
           systemDescriptor,
           s"$outputDirPathAIE/aie_${jsonName}/src/aie"
         )
+        KernelLibrary.generate(systemDescriptor, s"$outputDirPathAIE/aie_${jsonName}/src/aie")
         new java.io.File(s"$outputDirPathAIE/aie_${jsonName}/src/host/projects/pageRank/include").mkdirs()
         CppHeaderTemplate.generateCppHeader(
           systemDescriptor,

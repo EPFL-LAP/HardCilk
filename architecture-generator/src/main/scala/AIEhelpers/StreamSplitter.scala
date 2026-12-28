@@ -13,7 +13,10 @@ case class StreamSplitterDataRoute(taskName: String, peIndex: Int,
 case class StreamSplitterGroup(taskName: String, peIndex: Int,
     endpointName: String, aiePortType: String,
     dataRoutes: Vector[StreamSplitterDataRoute],
-    creditGroups: Vector[AIEPlioPhysicalSharingGroupDescriptor]) {
+    creditGroups: Vector[AIEPlioPhysicalSharingGroupDescriptor],
+    // > 0: records of a lane plan, [tag beat][payload beats] (TaggedRecordDemux).
+    // 0: fixed-size records with the tag at the end (StreamSplitter).
+    tagBeatBits: Int = 0) {
   val outputWidths: Vector[Int] = dataRoutes.map(_.bitWidth) ++ creditGroups.map(_ => 32)
   val physicalPortName: String =
     s"AIEOutput_${taskName}_${peIndex}_${endpointName}_${aiePortType}"
@@ -29,7 +32,8 @@ object StreamSplitterPlan {
     * that need more than two outputs then merge them explicitly (mergedOutputs).
     */
   def groups(descriptor: FullSysGenDescriptor): Vector[StreamSplitterGroup] =
-    if (descriptor.expandedAiePlioSharingGroups.isEmpty) Vector.empty
+    if (descriptor.usesLanes) descriptor.lanePlan.taggedStreams
+    else if (descriptor.expandedAiePlioSharingGroups.isEmpty) Vector.empty
     else sharingGroups(descriptor)
 
   private def sharingGroups(descriptor: FullSysGenDescriptor): Vector[StreamSplitterGroup] = {
@@ -109,6 +113,9 @@ object StreamSplitterPlan {
     }
   }
 
+  /** Sub-PEs of a task in pipeline order. */
+  def chain(d: FullSysGenDescriptor, task: String): Vector[String] = orderedEndpoints(d, task).map(_.name)
+
   private def orderedEndpoints(d: FullSysGenDescriptor, task: String): Vector[Endpoint] = {
     val all = d.subPEList.toVector.filter(_._2.peName == task).map { case (name, sub) =>
       Endpoint(name, normalize(name), sub.rwRequest.flatMap(_.nextsubPE), sub.taskOutputPorts)
@@ -129,14 +136,14 @@ object StreamSplitterPlan {
     result.toVector
   }
 
-  private def rwPort(r: RWRequestDescriptor): String = (r.`type`, r.mode) match {
+  def rwPort(r: RWRequestDescriptor): String = (r.`type`, r.mode) match {
     case ("read", "single") => s"readSingle${r.portWidth}Out"
     case ("read", "stream") => s"readStream${r.portWidth}Out"
     case ("write", "single") => s"writeSingle${r.portWidth}Out"
     case ("write", "stream") => s"writeStream${r.portWidth}Out"
     case other => throw new IllegalArgumentException(s"Unsupported rwRequest: $other")
   }
-  private def sourceWidth(r: RWRequestDescriptor): Int = {
+  def sourceWidth(r: RWRequestDescriptor): Int = {
     val n = (r.`type`, r.mode) match {
       case ("read", "single") => 64; case ("read", "stream") => 96
       case ("write", _) => 64 + r.portWidth

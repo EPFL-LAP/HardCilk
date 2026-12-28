@@ -58,18 +58,21 @@ trait HasHBMInterconnect extends Module {
     mutable.Map[(String, Int, String, String), axi4s.Interface]()
   private val attachedSplitAieOutputs = mutable.Set[(String, Int, String, String)]()
 
+  // PE indices on the AIE side are lanes (see FullSysGenDescriptor.laneView).
+  private def laneDescriptor: FullSysGenDescriptor = fullSysGenDescriptor.laneView
+
   private def getOrCreatePeIO(task: TaskDescriptor): PeIO = {
     peIOByTaskName.getOrElseUpdate(task.name, {
       val subPEs = fullSysGenDescriptor.subPEList.filter(_._2.peName == task.name)
       val sharingGroups = fullSysGenDescriptor.expandedAiePlioSharingGroups
         .filter(_.taskName == task.name)
-      val outputSplitterGroups = StreamSplitterPlan.groups(fullSysGenDescriptor)
+      val outputSplitterGroups = StreamSplitterPlan.groups(laneDescriptor)
         .filter(_.taskName == task.name)
       val directCreditRoutes = sharingGroups.filter(g => g.direction == "plToAie" &&
         !g.creditReturnPort.startsWith("read") && !g.creditReturnPort.startsWith("write"))
         .flatMap { g => g.peIndices.filterNot(i => outputSplitterGroups.exists(s =>
           s.peIndex == i && s.creditGroups.exists(_.name == g.name))).map { i =>
-          val connections = fullSysGenDescriptor.getSystemConnectionsDescriptor().connections
+          val connections = laneDescriptor.getSystemConnectionsDescriptor().connections
             .filter(c => c.srcPort.parentType == "PE" &&
               c.srcPort.parentName == task.name && c.srcPort.parentIndex == i &&
               c.srcPort.portType == g.creditReturnPort && c.dstPort.parentType == "HardCilk")
@@ -80,11 +83,12 @@ trait HasHBMInterconnect extends Module {
         }}.distinct
       Module(new PeIO(
         subPEs,
-        task.numProcessingElements,
+        task.numProcessingElements * task.duplicate,
         task.name,
         sharingGroups,
         outputSplitterGroups,
-        directCreditRoutes
+        directCreditRoutes,
+        lanesPerPE = task.duplicate
       ))
     })
   }
@@ -98,7 +102,7 @@ trait HasHBMInterconnect extends Module {
     // Tagged outputs also exist without shared forward inputs (e.g. Exp3).
     // Export their splitter ingress before attaching any logical PE outputs.
     (fullSysGenDescriptor.expandedAiePlioSharingGroups.map(_.taskName) ++
-      StreamSplitterPlan.groups(fullSysGenDescriptor).map(_.taskName))
+      StreamSplitterPlan.groups(laneDescriptor).map(_.taskName))
       .distinct
       .foreach { taskName =>
         val task = fullSysGenDescriptor.taskDescriptors
@@ -311,6 +315,18 @@ trait HasHBMInterconnect extends Module {
     merged
   }
 
+  /** One AXI master per PE for write buffers that exist once per lane. */
+  private def mastersPerPE(taskName: String, kind: String, writeBuffers: Seq[WriteBuffer]): Seq[axi4.full.Interface] =
+    writeBuffers.map(_.m_axi.asFull).grouped(fullSysGenDescriptor.lanesPerPE(taskName)).zipWithIndex.map {
+      case (Seq(single), _) => single
+      case (lanes, pe) =>
+        val mux = Module(new axi4.full.components.Mux(
+          new axi4.full.components.MuxConfig(axiSlaveCfg = lanes.head.cfg, numSlaves = lanes.size)))
+          .suggestName(s"${taskName}_${pe}_${kind}Mux")
+        lanes.zip(mux.s_axi).foreach { case (lane, slave) => lane :=> slave }
+        mux.m_axi
+    }.toSeq
+
   def buildAndConnectHBM(
       peMap: Map[String, Seq[VitisWriteBufferModule]],
       schedulerMap: Map[String, Scheduler],
@@ -325,7 +341,9 @@ trait HasHBMInterconnect extends Module {
     // [This is the code block from CleanHardCilk.scala, line 316 to 512]
 
     val interfacesPE = new ArrayBuffer[axi4.full.Interface]()
-    val mergedWriteBacks = new ArrayBuffer[WriteBuffer]()
+    // Tasks whose argument write-back already left through a merged master.
+    val mergedWriteBacks = mutable.Set[String]()
+    val argumentMasters = sendArgumentWBMap.map { case (name, wbs) => name -> mastersPerPE(name, "argOutWB", wbs) }
 
 
     peMap.foreach { case (taskName, peArray) =>
@@ -346,7 +364,7 @@ trait HasHBMInterconnect extends Module {
       if (subPEs.nonEmpty) {
         val peIO = getOrCreatePeIO(task)
         // merge_wb pairs PE replica i's single master with write-back i.
-        val writeBacks = sendArgumentWBMap.get(task.name)
+        val writeBacks = argumentMasters.get(task.name)
           .filter(_ => LutOpt.enabled("merge_wb"))
           .filter(_.length == peIO.axiMasters.length)
         require(!LutOpt.enabled("merge_wb") || writeBacks.isDefined || !sendArgumentWBMap.contains(task.name),
@@ -354,8 +372,8 @@ trait HasHBMInterconnect extends Module {
         peIO.axiMasters.zipWithIndex.foreach { case (port, index) =>
           writeBacks match {
             case Some(wbs) =>
-              interfacesPE.addOne(mergeReadAndWrite(port, wbs(index).m_axi.asFull, s"${task.name}_${index}"))
-              mergedWriteBacks += wbs(index)
+              interfacesPE.addOne(mergeReadAndWrite(port, wbs(index), s"${task.name}_${index}"))
+              mergedWriteBacks += task.name
             case None => interfacesPE.addOne(port)
           }
         }
@@ -389,17 +407,11 @@ trait HasHBMInterconnect extends Module {
     }
 
     spawnNextWBMap.foreach {
-      case (taskName, wbArray) =>
-        wbArray.foreach { wb =>
-          interfacesPE.addOne(wb.m_axi.asInstanceOf[axi4.RawInterface].asFull)
-        }
+      case (taskName, wbArray) => interfacesPE.addAll(mastersPerPE(taskName, "spawnNextWB", wbArray))
     }
 
-    sendArgumentWBMap.foreach {
-      case (taskName, wbArray) =>
-        wbArray.filterNot(mergedWriteBacks.contains).foreach { wb =>
-          interfacesPE.addOne(wb.m_axi.asInstanceOf[axi4.RawInterface].asFull)
-        }
+    argumentMasters.foreach {
+      case (taskName, masters) => if (!mergedWriteBacks(taskName)) interfacesPE.addAll(masters)
     }
 
     val interfacesScheduler = schedulerMap.values.flatMap(_.io_internal.vss_axi_full).to(ArrayBuffer)

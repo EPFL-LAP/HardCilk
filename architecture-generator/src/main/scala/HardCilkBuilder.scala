@@ -1,7 +1,11 @@
 package HardCilk
 
-import chext.amba.axi4
+import chext.amba.{axi4, axi4s}
+import axi4s.Casts._
+import chext.{elasticnew => e}
+import e.ConnectOp._
 import chisel3._
+import chisel3.experimental.prefix
 import Descriptors._
 import Scheduler._
 import Allocator._
@@ -18,7 +22,9 @@ object HardCilkBuilder {
   case class PortToExport(
       subsystemPortDescriptor: PortDescriptor,
       pePortDescriptor: PortDescriptor,
-      isSource: Boolean
+      isSource: Boolean,
+      // Set when the port belongs to lane logic and not to a subsystem.
+      physicalPort: Option[Data] = None
   )
 }
 
@@ -132,7 +138,7 @@ class HardCilkBuilder(desc: FullSysGenDescriptor, debug: Boolean, argCutCount: I
       * 1. Task has a PE HDL path which is empty
       * 2. task.generateSpawnNextWriteBuffer is true
       * 3. The task issues a spawnNext of another task type
-      * We create one write buffer per PE of the task type
+      * We create one write buffer per lane (one lane per PE without `duplicate`)
       */
 
     val spawnNextWBFactories = desc.taskDescriptors
@@ -143,7 +149,7 @@ class HardCilkBuilder(desc: FullSysGenDescriptor, debug: Boolean, argCutCount: I
       .map { task =>
         task.name -> (() => {
           val wbSeq = scala.collection.mutable.ArrayBuffer[WriteBuffer]()
-          for (_ <- 0 until task.numProcessingElements) {
+          for (_ <- 0 until task.numProcessingElements * task.duplicate) {
             val wb = Module(new WriteBuffer(
               new WriteBufferConfig(
                 wAddr = desc.widthAddress,
@@ -166,7 +172,7 @@ class HardCilkBuilder(desc: FullSysGenDescriptor, debug: Boolean, argCutCount: I
       .map { task =>
         task.name -> (() => {
           val wbSeq = scala.collection.mutable.ArrayBuffer[WriteBuffer]()
-          for (_ <- 0 until task.numProcessingElements) {
+          for (_ <- 0 until task.numProcessingElements * task.duplicate) {
             val wb = Module(new WriteBuffer(
               new WriteBufferConfig(
                 wAddr = desc.widthAddress,
@@ -215,6 +221,9 @@ class HardCilkBuilder(desc: FullSysGenDescriptor, debug: Boolean, argCutCount: I
 
   /**
    * Pure wiring logic — connects instantiated modules.
+   *
+   * PE indices in the returned pePortDescriptors are lanes. A task without
+   * `duplicate` has one lane per PE, so lane and PE index are the same.
    */
   def connectSubsystems(
       scheds: Map[String, Scheduler],
@@ -225,6 +234,52 @@ class HardCilkBuilder(desc: FullSysGenDescriptor, debug: Boolean, argCutCount: I
       spawnNextWBs: Map[String, Seq[WriteBuffer]],
       sendArgumentWBs: Map[String, Seq[WriteBuffer]]
   ): Seq[PortToExport] = {
+
+    /** Offers one HardCilk output to the lanes of a PE. A packet mux that serves
+      * several lanes counts as one receiver, named after its first lane.
+      */
+    def exportToLanes(connection: ConnectionDescriptor): Seq[PortToExport] = {
+      val PortDescriptor(taskName, _, pe, _, _) = connection.dstPort
+      val lanes = desc.lanesPerPE(taskName)
+      val step = if (desc.usesLanes) desc.lanePlan.lanesPerInput(taskName, connection.dstPort.bindPortType) else 1
+      def lanePort(lane: Int) = connection.dstPort.copy(parentIndex = pe * lanes + lane)
+      if (step == lanes) Seq(PortToExport(connection.srcPort, lanePort(0), isSource = true))
+      else {
+        val source = getPhysicalPort(connection.srcPort, scheds, allocs, notifiers, memAllocs, pes, spawnNextWBs, sendArgumentWBs)
+          .asInstanceOf[axi4s.Interface]
+        val distributor = Module(new aiehelpers.LaneDistributor(source.cfg.wData, lanes / step))
+          .suggestName(s"${taskName}_${pe}_${connection.dstPort.bindPortType}_distributor")
+        source.asLite :=> distributor.source.asLite
+        distributor.sinks.zipWithIndex.map { case (sink, i) =>
+          PortToExport(connection.srcPort, lanePort(i * step), isSource = true, Some(sink))
+        }
+      }
+    }
+
+    /** Merges one output of every lane of a PE into its HardCilk input. The lanes
+      * stay separate up to here, behind their own write buffers, so each write
+      * still releases exactly the tokens of its own lane.
+      */
+    def collectFromLanes(connection: ConnectionDescriptor, hardCilkPort: Data): Seq[Data] = {
+      val PortDescriptor(taskName, _, pe, _, _) = connection.srcPort
+      val lanes = desc.lanesPerPE(taskName)
+      if (lanes == 1) Seq(hardCilkPort)
+      else {
+        val sink = hardCilkPort.asInstanceOf[axi4s.Interface]
+        prefix(s"${taskName}_${pe}_${connection.srcPort.bindPortType}_collector") {
+          val sources = Seq.fill(lanes)(Wire(axi4s.Slave(sink.cfg)))
+          val ewireSources = sources.map { source =>
+            val ewireSource = e.EWire(chiselTypeOf(sink.asLite.bits))
+            source.asLite :=> ewireSource
+            ewireSource
+          }
+          val ewireNext = e.EWire(chiselTypeOf(sink.asLite.bits))
+          e.Arbiter(ewireSources, ewireNext, e.Chooser.rr)
+          e.SourceBuffer(ewireNext, 2) :=> sink.asLite
+          sources
+        }
+      }
+    }
 
     println(s"[HardCilk:Builder:197] Connecting ${scheds.size} schedulers, ${allocs.size} allocators, ${notifiers.size} notifiers, ${memAllocs.size} memAllocs")
 
@@ -273,13 +328,19 @@ class HardCilkBuilder(desc: FullSysGenDescriptor, debug: Boolean, argCutCount: I
       val peName = if (srcIsPE) connection.srcPort.parentName else if (dstIsPE) connection.dstPort.parentName else ""
       val peExists = pes.contains(peName)
       val peIdx = if (srcIsPE) connection.srcPort.parentIndex else if (dstIsPE) connection.dstPort.parentIndex else 0
-      val spawnNextWB = if (spawnNextWBs.get(peName).isDefined) spawnNextWBs(peName)(peIdx) else null
-      val sendArgumentWB = if (sendArgumentWBs.get(peName).isDefined) sendArgumentWBs(peName)(peIdx) else null
 
       println(s"[HardCilkBuilder] Connecting ${connection.srcPort} to ${connection.dstPort} (PE exists: ${peExists})")
 
       if (srcIsPE && !peExists) {
         val hardcilkPort = getPhysicalPort(connection.dstPort, scheds, allocs, notifiers, memAllocs, pes, spawnNextWBs, sendArgumentWBs)
+        val lanes = desc.lanesPerPE(peName)
+        collectFromLanes(connection, hardcilkPort).zipWithIndex.foreach { case (lanePort, i) =>
+        val lane = peIdx * lanes + i
+        val lanePePort = connection.srcPort.copy(parentIndex = lane)
+        val spawnNextWB = spawnNextWBs.get(peName).map(_(lane)).orNull
+        val sendArgumentWB = sendArgumentWBs.get(peName).map(_(lane)).orNull
+        val exportDirectly = PortToExport(connection.dstPort, lanePePort, isSource = false,
+          if (lanes == 1) None else Some(lanePort))
         // Connecting WB m_allows to HardCilk and exporting s_allows port
         connection.srcPort.portType match {
           case "taskOut" | "taskOutGlobal" => {
@@ -289,26 +350,27 @@ class HardCilkBuilder(desc: FullSysGenDescriptor, debug: Boolean, argCutCount: I
                 port.portType == connection.srcPort.portType && port.portIndex == connection.srcPort.portIndex
               }
               require(allowIndex >= 0, s"No spawn-next allow channel for ${connection.srcPort}")
-              spawnNextWB.m_allows(allowIndex) <> hardcilkPort
-              portsToExport += PortToExport(PortDescriptor(peName,"spawnNextWB",peIdx,"s_allows",allowIndex), connection.srcPort, isSource = false)
+              spawnNextWB.m_allows(allowIndex) <> lanePort
+              portsToExport += PortToExport(PortDescriptor(peName,"spawnNextWB",lane,"s_allows",allowIndex), lanePePort, isSource = false)
             } else {
-              portsToExport += PortToExport(connection.dstPort, connection.srcPort, isSource = false)
+              portsToExport += exportDirectly
             }
           }
           case "argOut" => {
             if (sendArgumentWB != null) {
-              sendArgumentWB.m_allows(0) <> hardcilkPort
-              portsToExport += PortToExport(PortDescriptor(peName,"sendArgumentWB",peIdx,"s_allows",0), connection.srcPort, isSource = false)
+              sendArgumentWB.m_allows(0) <> lanePort
+              portsToExport += PortToExport(PortDescriptor(peName,"sendArgumentWB",lane,"s_allows",0), lanePePort, isSource = false)
             } else {
-              portsToExport += PortToExport(connection.dstPort, connection.srcPort, isSource = false)
+              portsToExport += exportDirectly
             }
           }
           case _: String => {
-            portsToExport += PortToExport(connection.dstPort, connection.srcPort, isSource = false)
+            portsToExport += exportDirectly
           }
         }
+        }
       } else if (dstIsPE && !peExists) {
-        portsToExport += PortToExport(connection.srcPort, connection.dstPort, isSource = true)
+        portsToExport ++= exportToLanes(connection)
       } else {
         try {
           // Calls the helper from HardCilkUtil
@@ -329,8 +391,8 @@ class HardCilkBuilder(desc: FullSysGenDescriptor, debug: Boolean, argCutCount: I
             s"--> ${connection.dstPort.parentType}(${connection.dstPort.parentName}).${connection.dstPort.portType}.${connection.dstPort.portIndex}")
 
         } catch {
-          case e: Exception => {
-            println(s"ERROR during connection: ${e.getMessage}")
+          case ex: Exception => {
+            println(s"ERROR during connection: ${ex.getMessage}")
             println(s"Failed connection details: ${connection}")
           }
         }

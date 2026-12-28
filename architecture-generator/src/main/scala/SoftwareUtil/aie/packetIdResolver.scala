@@ -35,8 +35,8 @@ object AIEPacketIdResolver {
       ))
 
     descriptor.expandedAiePlioSharingGroups.map { group =>
-      val switchName = if (group.direction == "plToAie") s"${group.name}_split"
-        else s"${group.name}_merge"
+      val switchName = if (group.direction == "plToAie") s"${group.effectivePhysicalPortName}_split"
+        else s"${group.effectivePhysicalPortName}_merge"
       val branches = internal.flatMap(entry =>
         if (group.direction == "plToAie") parseBranch(entry, switchName)
         else parseMergeInput(entry, switchName))
@@ -47,12 +47,12 @@ object AIEPacketIdResolver {
         s"AIE packet switching report has duplicate outputs for '$switchName': ${duplicateIndices.toSeq.sorted.mkString(", ")}")
 
       val byIndex = branches.toMap
-      val expectedIndices = group.peIndices.indices
+      val expectedIndices = group.branchOffset until group.branchOffset + group.fanIn
       val missing = expectedIndices.filterNot(byIndex.contains)
       require(missing.isEmpty,
         s"AIE packet switching report has no packet ID for ${missing.map(i => s"$switchName.${if (group.direction == "plToAie") "out" else "in"}[$i]").mkString(", ")}")
 
-      val unexpected = byIndex.keySet.filterNot(expectedIndices.contains)
+      val unexpected = byIndex.keySet.filterNot(index => index >= 0 && index < group.plioFanIn)
       require(unexpected.isEmpty,
         s"AIE packet switching report contains unexpected outputs for '$switchName': ${unexpected.toSeq.sorted.mkString(", ")}")
 

@@ -109,7 +109,9 @@ case class RWRequestDescriptor(
     `type`: String,
     mode: String,
     portWidth: Int,
-    nextsubPE: Option[String] = None
+    nextsubPE: Option[String] = None,
+    // With duplicate > 1: one engine for all lanes of a PE instead of one per lane.
+    shared: Boolean = false
 ) {
   def validate(subPEName: String): Unit = {
     require(Set("read", "write").contains(`type`),
@@ -186,6 +188,9 @@ case class TaskDescriptor(
     name: String,
     peVersion: String = "1.0",
     peHDLPath: String = "",
+    // Copies of the AIE pipeline inside each PE ("lanes"). The scheduler,
+    // allocator and notifier networks see only numProcessingElements.
+    duplicate: Int = 1,
     isRoot: Boolean,
     isCont: Boolean,
     dynamicMemAlloc: Boolean,
@@ -230,6 +235,9 @@ case class TaskDescriptor(
     sidesConfigs.foreach(_.validate())
 
     require(numProcessingElements > 0, s"Task '$name': numProcessingElements must be > 0")
+    require(duplicate > 0, s"Task '$name': duplicate must be > 0")
+    require(duplicate == 1 || peHDLPath.isEmpty,
+      s"Task '$name': duplicate applies only to exported (AIE) PEs, but peHDLPath is set")
     require(isPow2(widthTask) && widthTask <= 1024, s"Task '$name': widthTask must be power of 2 and <= 1024")
 
     if (peHDLPath.nonEmpty) {
@@ -362,6 +370,42 @@ case class AIEPlioSharingGroupDescriptor(
   }
 }
 
+/** Compact PLIO sharing: every PLIO of these ports serves `lanes` lanes.
+  *
+  * @param ports
+  *   "subPE.port" names, or "task.port" for a task without sub-PEs. Several ports
+  *   share the PLIO: inputs of one task, or outputs of one kernel. A port listed in
+  *   mergedOutputs stands for its whole stream.
+  * @param lanes
+  *   number of consecutive lanes (AIE pipelines, across PEs) on one PLIO
+  * @param creditReturnPort
+  *   kernel output that returns the credits of an input; derived when empty
+  * @param fifoWords
+  *   receive FIFO words of the first branch (branch b gets fifoWords + b);
+  *   derived when 0
+  * @param segmentBeats
+  *   elements per packet of a read-stream input; derived when 0
+  */
+case class PlioSharingDescriptor(
+    ports: List[String],
+    lanes: Int,
+    creditReturnPort: String = "",
+    fifoWords: Int = 0,
+    segmentBeats: Int = 0
+) {
+  def label: String = ports.mkString("+")
+
+  def validate(): Unit = {
+    require(ports.nonEmpty && ports.distinct.size == ports.size,
+      s"plioSharing '$label': ports must list at least one port and no port twice")
+    require(ports.forall(_.matches("[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z_][A-Za-z0-9_]*")),
+      s"plioSharing '$label': ports must have the form subPE.port")
+    require(lanes >= 1 && lanes <= 32, s"plioSharing '$label': lanes must be in [1,32]")
+    require(fifoWords >= 0 && segmentBeats >= 0,
+      s"plioSharing '$label': fifoWords and segmentBeats must be non-negative")
+  }
+}
+
 object AiePlioSharingMode {
   val Single = "single"
   val Stream = "stream"
@@ -405,9 +449,19 @@ case class AIEPlioPhysicalSharingGroupDescriptor(
     aieFifoDepth: Int,
     segmentBeats: Int,
     lengthDriven: Boolean,
-    creditTag: Int
+    creditTag: Int,
+    // Groups made from plioSharing (Util.AieLanePlan). Several of them may sit on
+    // one PLIO (physicalPortName); each owns branches [branchOffset, +fanIn).
+    compact: Boolean = false,
+    branchOffset: Int = 0,
+    plioBranches: Int = 0,
+    // Lanes among which the packet mux may place a PE's record.
+    lanesPerInput: Int = 1
 ) {
   @transient private var resolvedPacketIds: Vector[Int] = Vector.empty
+
+  /** Packet branches of the whole PLIO, over all groups that share it. */
+  def plioFanIn: Int = if (plioBranches > 0) plioBranches else fanIn
 
   def fanIn: Int = peIndices.length
 
@@ -425,7 +479,8 @@ case class AIEPlioPhysicalSharingGroupDescriptor(
 
   /** Complete fixed records or bounded segments held by each receive FIFO. */
   def receiveCreditCapacities: Vector[Int] =
-    receiveFifoDepths.map(_ / receiveUnitWords)
+    if (compact) Vector.fill(fanIn)(creditCapacity)
+    else receiveFifoDepths.map(_ / receiveUnitWords)
 
   def effectivePhysicalPortName: String =
     if (physicalPortName.nonEmpty) physicalPortName else name
@@ -438,6 +493,7 @@ case class AIEPlioPhysicalSharingGroupDescriptor(
 
   def packetPortWidth: Int =
     mode match {
+      case _ if compact => physicalPlioWidth
       case AiePlioSharingMode.Single if direction == "aieToPl" => physicalPlioWidth
       case AiePlioSharingMode.Single => logicalWidth + 32
       case AiePlioSharingMode.Stream => physicalPlioWidth
@@ -575,13 +631,57 @@ case class FullSysGenDescriptor(
     transformPattern: List[Int] = List(),
     widthAXIAddress: Int = 34,
     fpgaCountSim: Int = 1,
-    aiePlioSharingGroups: List[AIEPlioSharingGroupDescriptor] = List.empty
+    aiePlioSharingGroups: List[AIEPlioSharingGroupDescriptor] = List.empty,
+    plioSharing: List[PlioSharingDescriptor] = List.empty
 ) {
+  // Set on the descriptor returned by laneView.
+  private var coreView: Option[FullSysGenDescriptor] = None
+
+  /** True when AIE lanes and PLIOs follow Util.AieLanePlan. */
+  def usesLanes: Boolean = plioSharing.nonEmpty || taskDescriptors.exists(_.duplicate > 1)
+
+  /** The system as the AIE side sees it: one PE per lane.
+    *
+    * AIE graph, PLIOs, packet routing and PL lane logic use this view. Everything
+    * inside HardCilk uses the original descriptor. Without lanes both are the same.
+    */
+  lazy val laneView: FullSysGenDescriptor =
+    if (coreView.nonEmpty || !usesLanes) this
+    else {
+      val view = copy(taskDescriptors = taskDescriptors.map(task => task.copy(
+        numProcessingElements = task.numProcessingElements * task.duplicate,
+        mergedOutputs = List.empty)))
+      view.coreView = Some(this)
+      view
+    }
+
+  private def coreTask(taskName: String): TaskDescriptor =
+    coreView.getOrElse(this).taskDescriptors.find(_.name == taskName).get
+
+  /** Lanes in each PE of a task, in either view. */
+  def lanesPerPE(taskName: String): Int = coreTask(taskName).duplicate
+
+  /** The task's mergedOutputs, in either view. */
+  def mergedOutputsOf(taskName: String): List[List[String]] = coreTask(taskName).mergedOutputs
+
+  /** Name of an AIE endpoint (a sub-PE, or a task without sub-PEs) in generated code. */
+  def aieEndpointName(name: String): String =
+    if (subPEList.contains(name)) name.toLowerCase.replaceAll("[^a-z0-9_]", "") else name
+
   /**
     * Expand the compact JSON groups once so packet-ID resolution and every
     * downstream generator operate on the same mutable physical descriptors.
     */
-  lazy val expandedAiePlioSharingGroups: List[AIEPlioPhysicalSharingGroupDescriptor] = {
+  lazy val expandedAiePlioSharingGroups: List[AIEPlioPhysicalSharingGroupDescriptor] =
+    if (!usesLanes) expandSharingGroups()
+    else if (coreView.isEmpty) laneView.expandedAiePlioSharingGroups
+    else lanePlan.groups
+
+  /** Streams, credits and shared PLIOs of the AIE lanes. Only with usesLanes. */
+  lazy val lanePlan: Util.AieLanePlan =
+    if (coreView.isEmpty) laneView.lanePlan else new Util.AieLanePlan(this)
+
+  private def expandSharingGroups(): List[AIEPlioPhysicalSharingGroupDescriptor] = {
     val nextPeIndex = mutable.Map.empty[(String, String), Int].withDefaultValue(0)
 
     aiePlioSharingGroups.zipWithIndex.map { case (group, groupIndex) =>
@@ -1076,9 +1176,14 @@ case class FullSysGenDescriptor(
 
   def validate(): Unit = {
     taskDescriptors.foreach(_.validate()) // Validate all sub-tasks
+    if (usesLanes) {
+      require(aiePlioSharingGroups.isEmpty,
+        "aiePlioSharingGroups cannot be combined with plioSharing or duplicate")
+      require(!mFPGASynth && !mFPGASimulation, "plioSharing and duplicate do not support multi-FPGA systems")
+    }
     val physicalSharingGroups = expandedAiePlioSharingGroups
 
-    val physicalNames = physicalSharingGroups.map(_.effectivePhysicalPortName)
+    val physicalNames = physicalSharingGroups.filterNot(_.compact).map(_.effectivePhysicalPortName)
     require(physicalNames.distinct.length == physicalNames.length,
       "AIE PLIO sharing groups must have unique physical port names")
     val sharedLogicalEndpoints = physicalSharingGroups.flatMap(group =>

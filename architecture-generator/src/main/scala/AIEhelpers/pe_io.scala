@@ -66,9 +66,13 @@ class PeIO(
     taskName: String = "",
     sharingGroups: Seq[AIEPlioPhysicalSharingGroupDescriptor] = Seq.empty,
     outputSplitterGroups: Seq[StreamSplitterGroup] = Seq.empty,
-    directCreditRoutes: Seq[StreamSplitterDataRoute] = Seq.empty
+    directCreditRoutes: Seq[StreamSplitterDataRoute] = Seq.empty,
+    lanesPerPE: Int = 1
 ) extends Module {
+  // `count` and every index below are lanes: copies of the AIE pipeline. Each
+  // group of lanesPerPE consecutive lanes belongs to one HardCilk PE.
   require(count >= 0, "count must be non-negative")
+  require(lanesPerPE >= 1 && count % lanesPerPE == 0, "lanes must fill whole PEs")
   require(sharingGroups.forall(_.taskName == taskName),
     s"Every sharing group passed to PeIO($taskName) must belong to task '$taskName'")
   require(outputSplitterGroups.forall(_.taskName == taskName),
@@ -127,9 +131,35 @@ class PeIO(
 
   private val internallySharedSplitters = sharingGroups.filter(_.sourceKind == AiePlioSourceKind.PackedOutput)
     .flatMap(g => g.peIndices.map(i => (g.taskName, i,
-      g.subPEName.toLowerCase.replaceAll("[^a-z0-9_]", ""), g.portName))).toSet
+      normalizedEndpoint(g.subPEName), g.portName))).toSet
 
-  private val outputSplitters = outputSplitterGroups.map { group =>
+  private def normalizedEndpoint(name: String): String =
+    if (subPEs.contains(name)) name.toLowerCase.replaceAll("[^a-z0-9_]", "") else name
+
+  /** Tagged stream of a lane plan: the tag comes first and records are only as
+    * long as their own payload.
+    */
+  private def taggedOutput(group: StreamSplitterGroup): SplitterResult = {
+    val demux = Module(new Util.TaggedRecordDemux(Util.TaggedRecordDemuxConfig(
+      group.dataRoutes.map(_.bitWidth), group.tagBeatBits, group.creditGroups.size)))
+    demux.suggestName(s"${group.endpointName}_${group.peIndex}_taggedDemux")
+    val input =
+      if (internallySharedSplitters((group.taskName, group.peIndex, group.endpointName, group.aiePortType)))
+        Wire(axi4s.Slave(demux.s_axis.cfg))
+      else IO(axi4s.Slave(demux.s_axis.cfg)).suggestName(group.physicalPortName)
+    input.asLite :=> demux.s_axis.asLite
+
+    val dataOutputs = group.dataRoutes.zip(demux.m_axis).map { case (route, source) =>
+      val output = IO(axi4s.Master(axi4s.Config(wData = route.bitWidth, onlyRV = true)))
+        .suggestName(s"${group.endpointName}_${group.peIndex}_${route.portType}_split")
+      source.asLite :=> output.asLite
+      PeSplitDataOutput(route, output)
+    }
+    SplitterResult(PeSplitPhysicalInput(group, input), dataOutputs,
+      group.creditGroups.zip(demux.credit).map { case (credit, pulse) => (credit, group.peIndex, pulse) })
+  }
+
+  private val outputSplitters = outputSplitterGroups.map { group => if (group.tagBeatBits > 0) taggedOutput(group) else {
     val cfg = StreamSplitter_Config(group.outputWidths, shouldBufferOutput = true,
       shouldBufferInput = !LutOpt.enabled("splitter_lean"))
     val dut = Module(new StreamSplitter_Basic(cfg))
@@ -153,7 +183,7 @@ class PeIO(
       (creditGroup, group.peIndex, source.asLite.fire)
     }
     SplitterResult(PeSplitPhysicalInput(group, input), dataOutputs, creditPulses)
-  }
+  }}
 
   val splitPhysicalInputs: Seq[PeSplitPhysicalInput] =
     outputSplitters.map(_.physicalInput).filterNot { split =>
@@ -168,10 +198,12 @@ class PeIO(
     sharingGroups.exists(group => group.sourceKind == AiePlioSourceKind.RwRequest &&
       group.subPEName == subPEName && group.peIndices.contains(index))
 
+  private def usesSharedEngine(req: RWRequestDescriptor): Boolean = req.shared && lanesPerPE > 1
+
   private val internalRwPorts: Seq[PeRwPort] =
     (0 until count).flatMap { index =>
       subPEs.toSeq.sortBy(_._1).flatMap { case (name, descriptor) =>
-        descriptor.rwRequest.map { req =>
+        descriptor.rwRequest.filterNot(usesSharedEngine).map { req =>
           val instanceName = s"${name}_${index}"
           println(s"Generating rwPort for PE ${descriptor.peName}, subPE $name, index $index, type ${req.`type`}, mode ${req.mode}")
 
@@ -273,9 +305,80 @@ class PeIO(
       }
     }
 
-  // Share memory access within each PE replica, while retaining every task/result port.
-  private val groupedMasters = internalRwPorts
-    .groupBy(port => (port.index, subPEs(port.subPEName).peName))
+  // rwRequest.shared: one engine serves all lanes of a PE. Each lane still has
+  // its own request and result port; all lanes of the PE name the same master.
+  private val sharedRwPorts: Seq[PeRwPort] =
+    for {
+      pe <- 0 until count / lanesPerPE
+      (name, descriptor) <- subPEs.toSeq.sortBy(_._1)
+      req <- descriptor.rwRequest.toSeq.filter(usesSharedEngine)
+      port <- sharedEnginePorts(name, pe, req)
+    } yield port
+
+  private def sharedEnginePorts(name: String, pe: Int, req: RWRequestDescriptor): Seq[PeRwPort] = {
+    val lanes = (pe * lanesPerPE until (pe + 1) * lanesPerPE)
+    val portType = StreamSplitterPlan.rwPort(req)
+    val engineName = s"${name}_pe$pe"
+
+    def requestPort(lane: Int, cfg: axi4s.Config): axi4s.Interface =
+      if (isSharedRwRequest(name, lane)) Wire(axi4s.Slave(cfg)).suggestName(s"${name}_${lane}_sourceTask")
+      else IO(axi4s.Slave(cfg)).suggestName(s"${name}_${lane}_sourceTask")
+
+    def readPorts(engineTask: axi4s.Interface, engineResult: axi4s.Interface, engineMaster: a4.RawInterface): Seq[PeRwPort] = {
+      val m_axi = Wire(a4.Master(engineMaster.cfg)).suggestName(s"${engineName}_m_axi")
+      engineMaster :=> m_axi.asFull
+      val shared = Module(new SharedReadEngine(lanesPerPE, req.portWidth, req.mode == "stream"))
+        .suggestName(s"${engineName}_sharedEngine")
+      shared.engineTask.asLite :=> engineTask.asLite
+      engineResult.asFull :=> shared.engineResult.asFull
+      lanes.zipWithIndex.map { case (lane, i) =>
+        val sourceTask = requestPort(lane, engineTask.cfg)
+        connectRwRequestOutput(name, lane, portType, sourceTask, shared.sourceTask(i))
+        val ewireResult = e.EWire(new axi4s.FullChannel(engineResult.cfg))
+        shared.sinkResult(i).asFull :=> ewireResult
+        val sinkResult = Option.when(!isSharedReadResponse(name, lane)) {
+          val external = IO(axi4s.Master(engineResult.cfg)).suggestName(s"${name}_${lane}_sinkResult")
+          ewireResult :=> external.asFull
+          external
+        }
+        PeRwPort(name, lane, sourceTask, sinkResult, Some(ewireResult), m_axi)
+      }
+    }
+
+    (req.`type`, req.mode) match {
+      case ("read", "single") =>
+        val dut = Module(new ReadSingle_Basic(ReadSingle_Config(dataWidth = req.portWidth)))
+        readPorts(dut.sourceTask, dut.sinkResult, dut.m_axi)
+      case ("read", "stream") =>
+        val dut = Module(new ReadStreamWSplitter_Basic(ReadStream_Config(dataWidth = req.portWidth)))
+        readPorts(dut.sourceTask, dut.sinkResult, dut.m_axi)
+      case ("write", "single") =>
+        // Writes have no response, so the lanes only take turns.
+        val cfg = WriteSingle_Config(dataWidth = req.portWidth)
+        val dut = Module(new WriteSingle_Basic(cfg))
+        val m_axi = Wire(a4.Master(cfg.axiCfg)).suggestName(s"${engineName}_m_axi")
+        dut.m_axi :=> m_axi.asFull
+        val requests = lanes.map { lane =>
+          val sourceTask = requestPort(lane, cfg.inputCfg)
+          val ewireRequest = e.EWire(chiselTypeOf(dut.sourceTask.asLite.bits))
+          val lite = Wire(axi4s.Master(cfg.inputCfg))
+          connectRwRequestOutput(name, lane, portType, sourceTask, lite)
+          lite.asLite :=> ewireRequest
+          (PeRwPort(name, lane, sourceTask, None, None, m_axi), ewireRequest)
+        }
+        val ewireNext = e.EWire(chiselTypeOf(dut.sourceTask.asLite.bits))
+        e.Arbiter(requests.map(_._2), ewireNext, e.Chooser.rr)
+        ewireNext :=> dut.sourceTask.asLite
+        requests.map(_._1)
+      case other =>
+        throw new Exception(s"Unsupported shared rwRequest for subPE $name: $other")
+    }
+  }
+
+  // Share memory access within each PE, while retaining every task/result port.
+  private val groupedMasters = (internalRwPorts ++ sharedRwPorts.groupBy(p => (p.index / lanesPerPE, p.subPEName))
+      .toSeq.sortBy(_._1).map(_._2.minBy(_.index)))
+    .groupBy(port => (port.index / lanesPerPE, subPEs(port.subPEName).peName))
     .toSeq.sortBy(_._1)
     .map { case (key @ (index, peName), ports) =>
       val groupName = s"${peName}_${index}"
@@ -311,8 +414,8 @@ class PeIO(
   private val masterByPE = groupedMasters.toMap
 
   // Entries in the same PE replica refer to the same exposed AXI master.
-  val rwPorts: Seq[PeRwPort] = internalRwPorts.map { port =>
-    port.copy(m_axi = masterByPE((port.index, subPEs(port.subPEName).peName)))
+  val rwPorts: Seq[PeRwPort] = (internalRwPorts ++ sharedRwPorts).map { port =>
+    port.copy(m_axi = masterByPE((port.index / lanesPerPE, subPEs(port.subPEName).peName)))
   }
 
   val axiMasters: Seq[a4.full.Interface] =
@@ -367,7 +470,8 @@ class PeIO(
     val hardCilkInputs = scala.collection.mutable.ArrayBuffer[PeSharedHardCilkInput]()
     val readResponseKeys = scala.collection.mutable.Set[(String, Int)]()
 
-    group.peIndices.zipWithIndex.foreach { case (peIndex, laneIndex) =>
+    // An input that may use several lanes is named after the first of them.
+    group.peIndices.grouped(group.lanesPerInput).map(_.head).zipWithIndex.foreach { case (peIndex, laneIndex) =>
       group.sourceKind match {
         case AiePlioSourceKind.HardCilkInput =>
           require(!streamMode,
@@ -408,8 +512,10 @@ class PeIO(
       }
     }
 
-    val output = IO(axi4s.Master(packetCfg))
-      .suggestName(group.effectivePhysicalPortName)
+    // Several groups on one PLIO are merged below (packetMerges).
+    val output =
+      if (group.plioFanIn == group.fanIn) IO(axi4s.Master(packetCfg)).suggestName(group.effectivePhysicalPortName)
+      else Wire(axi4s.Master(packetCfg)).suggestName(s"${group.name}_packets")
     packetOutputSource.asFull :=> output.asFull
 
     PacketizerResult(
@@ -427,6 +533,13 @@ class PeIO(
     val effectiveInitialCredits = effectiveCreditCapacities
 
     group.mode match {
+      case AiePlioSharingMode.Single if group.compact =>
+        val dut = Module(new AiePacketMuxAnyLane(
+          group.packetIds, group.lanesPerInput, group.logicalWidth, group.creditCapacity))
+        dut.suggestName(s"${group.name}_packetMux")
+        connectCreditReturns(group, dut.creditReturn.toSeq)
+        connectPacketMux(group, dut.packetIn.head.cfg, dut.packetOut.cfg, dut.packetIn.toSeq, dut.packetOut, streamMode = false)
+
       case AiePlioSharingMode.Single =>
         val cfg = AiePacketMuxSingle_Config(
           packetIds = group.packetIds,
@@ -484,10 +597,46 @@ class PeIO(
   val sharedReadResponseKeys: Set[(String, Int)] =
     packetizers.flatMap(_.readResponseKeys).toSet
 
-  val sharedPacketOutputs: Seq[PeSharedPacketOutput] =
-    packetizers.map(_.packetOutput)
+  /** Groups that share a PLIO, with the PLIO name, in branch order. */
+  private def multiPortPlios(direction: String): Seq[(String, Seq[AIEPlioPhysicalSharingGroupDescriptor])] =
+    sharingGroups.filter(g => g.direction == direction && g.plioFanIn != g.fanIn)
+      .groupBy(_.effectivePhysicalPortName).toSeq.sortBy(_._1)
+      .map { case (plio, groups) => plio -> groups.sortBy(_.branchOffset) }
 
-  private val outputDemuxes = sharingGroups.filter(_.direction == "aieToPl").map { group =>
+  private val packetMerges = multiPortPlios("plToAie").map { case (plio, groups) =>
+    val merge = Module(new AiePacketMerge(groups.size)).suggestName(s"${plio}_packetMerge")
+    groups.zip(merge.sources).foreach { case (group, source) =>
+      packetizers.map(_.packetOutput).find(_.groupName == group.name).get.source.asFull :=> source.asFull
+    }
+    val output = IO(axi4s.Master(merge.sink.cfg)).suggestName(plio)
+    merge.sink.asFull :=> output.asFull
+    PeSharedPacketOutput(plio, plio, output)
+  }
+
+  val sharedPacketOutputs: Seq[PeSharedPacketOutput] =
+    packetizers.map(_.packetOutput).filterNot(o => packetMerges.exists(_.physicalPortName == o.physicalPortName)) ++ packetMerges
+
+  // Tagged streams on shared PLIOs. Packet length varies with the tag, so the
+  // router only separates lanes; each lane's TaggedRecordDemux reads the records.
+  private val packetRouters = sharingGroups
+    .filter(g => g.direction == "aieToPl" && g.compact && g.sourceKind == AiePlioSourceKind.PackedOutput)
+    .groupBy(_.effectivePhysicalPortName).toSeq.sortBy(_._1).map { case (plio, unordered) =>
+      val groups = unordered.sortBy(_.branchOffset)
+      val router = Module(new AiePacketRouter(groups.flatMap(_.packetIds))).suggestName(s"${plio}_packetRouter")
+      val physical = IO(axi4s.Slave(router.packetIn.cfg)).suggestName(plio)
+      physical.asFull :=> router.packetIn.asFull
+      val streams = groups.flatMap(group => group.peIndices.map(lane => (group, lane)))
+      streams.zip(router.wordsOut).foreach { case ((group, lane), words) =>
+        val tagged = outputSplitters.map(_.physicalInput).find(input =>
+          input.group.peIndex == lane && input.group.aiePortType == group.portName &&
+            input.group.endpointName == normalizedEndpoint(group.subPEName)).get
+        words.asLite :=> tagged.sink.asLite
+      }
+      PeSharedPacketInput(plio, physical)
+    }
+
+  private val outputDemuxes = sharingGroups.filter(g => g.direction == "aieToPl" &&
+      !(g.compact && g.sourceKind == AiePlioSourceKind.PackedOutput)).map { group =>
     val cfg = AiePacketDemuxSingle_Config(group.packetIds, group.logicalWidth, group.fifoDepth)
     val dut = Module(new AiePacketDemuxSingle_Basic(cfg))
     dut.suggestName(s"${group.name}_singlePacketDemux")
@@ -532,7 +681,7 @@ class PeIO(
     (PeSharedPacketInput(group.effectivePhysicalPortName, physical), logical, packed.toSeq)
   }
 
-  val sharedPacketInputs: Seq[PeSharedPacketInput] = outputDemuxes.map(_._1)
+  val sharedPacketInputs: Seq[PeSharedPacketInput] = outputDemuxes.map(_._1) ++ packetRouters
   val sharedHardCilkOutputs: Seq[PeSharedHardCilkOutput] = outputDemuxes.flatMap(_._2)
   val sharedPackedOutputs: Seq[PeSharedPackedOutput] = outputDemuxes.flatMap(_._3)
   val sharedRwRequestKeys: Set[(String, Int)] = sharingGroups

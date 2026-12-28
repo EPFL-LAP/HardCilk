@@ -15,9 +15,11 @@ import elastic.TransformOp._
   *   data width of every output; the destination index of a record selects one
   * @param wBeat
   *   width of the input stream (the AIE PLIO width)
+  * @param credits
+  *   number of credit tags; they follow the output indices and have no payload
   */
-case class TaggedRecordDemuxConfig(widths: Seq[Int], wBeat: Int = 128) {
-  require(widths.length >= 2, "TaggedRecordDemux needs at least two outputs")
+case class TaggedRecordDemuxConfig(widths: Seq[Int], wBeat: Int = 128, credits: Int = 0) {
+  require(widths.nonEmpty && credits >= 0, "TaggedRecordDemux needs at least one output")
   require(widths.forall(_ > 0), "TaggedRecordDemux output widths must be > 0")
   require(wBeat >= 32 && wBeat % 32 == 0, "TaggedRecordDemux beat width must be a multiple of 32")
 
@@ -40,6 +42,9 @@ case class TaggedRecordDemuxConfig(widths: Seq[Int], wBeat: Int = 128) {
   *     the least-significant bits of the output word, as a Vitis width
   *     converter would place them.
   *
+  * A header with index `widths.length + c` is a credit record: it has no payload
+  * and pulses `credit(c)`.
+  *
   * A record whose destination index is out of range is dropped after one
   * payload beat (protocol error).
   *
@@ -51,10 +56,13 @@ case class TaggedRecordDemuxConfig(widths: Seq[Int], wBeat: Int = 128) {
 class TaggedRecordDemux(cfg: TaggedRecordDemuxConfig) extends Module {
   import cfg._
 
-  override def desiredName: String = s"TaggedRecordDemux_${widths.mkString("_")}"
+  // The plain 128-bit form keeps its original name.
+  override def desiredName: String = s"TaggedRecordDemux_${widths.mkString("_")}" +
+    (if (wBeat == 128) "" else s"_b$wBeat") + (if (credits == 0) "" else s"_c$credits")
 
   val s_axis = IO(axi4s.Slave(axi4s.Config(wData = wBeat, onlyRV = true)))
   val m_axis = widths.map(w => IO(axi4s.Master(axi4s.Config(wData = w, onlyRV = true))))
+  val credit = Seq.tabulate(credits)(i => IO(Output(Bool())).suggestName(s"credit_$i"))
 
   // Assembly state. These registers are written only below, beat by beat; this
   // primitive keeps one record buffer instead of an Arrival plus a record queue.
@@ -71,11 +79,18 @@ class TaggedRecordDemux(cfg: TaggedRecordDemuxConfig) extends Module {
   private val source = s_axis.asLite
   source.ready := !full
 
+  private val isCredit =
+    if (credits == 0) false.B
+    else source.bits(31, 0) >= widths.length.U && source.bits(31, 0) < (widths.length + credits).U
+  credit.zipWithIndex.foreach { case (pulse, i) =>
+    pulse := source.fire && !inPayload && source.bits(31, 0) === (widths.length + i).U
+  }
+
   when(source.fire) {
     when(!inPayload) {
       select := source.bits(31, 0)
       beatIdx := 0.U
-      inPayload := true.B
+      inPayload := !isCredit
     }.otherwise {
       payload(beatIdx) := source.bits
       when(!selectValid || beatIdx === lastBeatIdx(selectIdx)) {
@@ -96,7 +111,10 @@ class TaggedRecordDemux(cfg: TaggedRecordDemuxConfig) extends Module {
   recordSelect.bits := selectIdx
 
   private val routed = Seq.fill(widths.length)(Wire(Irrevocable(UInt(wRecord.W))))
-  elastic.Demux(record, routed, recordSelect)
+  if (widths.length == 1) {
+    record :=> routed.head
+    recordSelect.ready := true.B
+  } else elastic.Demux(record, routed, recordSelect)
 
   routed.zip(m_axis).zip(widths).foreach { case ((r, m), w) =>
     r.transform[Bits](UInt(w.W)) { (in, out) => out := in(w - 1, 0) } :=> m.asLite

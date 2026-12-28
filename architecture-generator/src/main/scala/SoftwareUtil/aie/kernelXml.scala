@@ -284,9 +284,9 @@ object KernelXmlTemplate {
   }
 
   private def renderTopKernelXml(descriptor: FullSysGenDescriptor): String = {
-    val mAxiPortCount = getHardCilkAxiPortCount(descriptor)
+    val mAxiPortCount = getHardCilkAxiPortCount(descriptor) // per PE; streams are per lane
     val mAxiDataWidth = 256
-    val streamPorts = buildTopStreamPortDefs(descriptor)
+    val streamPorts = buildTopStreamPortDefs(descriptor.laneView)
     val mgmtArgs = buildTopMgmtArgDefs(descriptor)
 
     val mAxiPortLines = (0 until mAxiPortCount).map { i =>
@@ -446,7 +446,7 @@ object KernelXmlTemplate {
       if (group.sourceKind == AiePlioSourceKind.PackedOutput &&
           !splitterGroups.exists(s => s.taskName == group.taskName &&
             group.peIndices.contains(s.peIndex) && s.aiePortType == group.portName &&
-            s.endpointName == group.subPEName.toLowerCase.replaceAll("[^a-z0-9_]", ""))) {
+            s.endpointName == descriptor.aieEndpointName(group.subPEName))) {
         group.peIndices.foreach { peIndex =>
           ports += TopStreamPortDef(s"${group.name}_packed_$peIndex", "read_only", group.logicalWidth)
         }
@@ -463,12 +463,12 @@ object KernelXmlTemplate {
         g.sourceKind == AiePlioSourceKind.PackedOutput &&
           g.taskName == split.taskName && g.peIndices.contains(split.peIndex) &&
           g.portName == split.aiePortType &&
-          g.subPEName.toLowerCase.replaceAll("[^a-z0-9_]", "") == split.endpointName)
+          descriptor.aieEndpointName(g.subPEName) == split.endpointName)
     }.foreach { group =>
       ports += TopStreamPortDef(
         bindPortName = group.physicalPortName,
         mode = "read_only",
-        bitWidth = group.outputWidths.max + 128
+        bitWidth = if (group.tagBeatBits > 0) group.tagBeatBits else group.outputWidths.max + 128
       )
     }
 

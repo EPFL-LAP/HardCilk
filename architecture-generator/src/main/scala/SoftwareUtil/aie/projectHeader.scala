@@ -55,7 +55,8 @@ object ProjectHeaderTemplate {
       aliasName: String
   )
 
-  def generateProjectHeader(descriptor: FullSysGenDescriptor, projectFolder: String): Unit = {
+  def generateProjectHeader(system: FullSysGenDescriptor, projectFolder: String): Unit = {
+    val descriptor = system.laneView
     val units = buildUnits(descriptor)
     val portBitWidthsByTaskPePort = buildHardCilkPortBitWidthsByTaskPePort(descriptor)
     val logicalPorts = buildPortDefs(descriptor, units, portBitWidthsByTaskPePort)
@@ -65,7 +66,7 @@ object ProjectHeaderTemplate {
       "V6 slot-credit mode does not use legacy routing overrides")
     val creditGroups = sharingGroups.filter(_.direction == "plToAie")
     val creditBindings = buildCreditBindings(units, creditGroups)
-    if (sharingGroups.nonEmpty) generateManualCreditConfig(projectFolder, units, descriptor, creditBindings)
+    if (sharingGroups.nonEmpty && !descriptor.usesLanes) generateManualCreditConfig(projectFolder, units, descriptor, creditBindings)
     val sharedMembers = sharingGroups.flatMap(_.members).toSet
     val portDirection = logicalPorts.map(p => p.varName -> p.direction).toMap
     sharingGroups.foreach { group =>
@@ -74,10 +75,12 @@ object ProjectHeaderTemplate {
       require(invalid.isEmpty,
         s"AIE PLIO sharing group '${group.name}' requires generated $requiredDirection PLIOs: ${invalid.mkString(", ")}")
     }
-    val inputGroups = sharingGroups.filter(_.direction == "plToAie")
-    val outputGroups = sharingGroups.filter(_.direction == "aieToPl")
+    // One entry per PLIO; several groups may share it (see plioFanIn).
+    val sharedPlios = sharingGroups.distinctBy(_.effectivePhysicalPortName)
+    val inputGroups = sharedPlios.filter(_.direction == "plToAie")
+    val outputGroups = sharedPlios.filter(_.direction == "aieToPl")
 
-    val physicalPorts = sharingGroups.map { group =>
+    val physicalPorts = sharedPlios.map { group =>
       PortDef(
         varName = group.effectivePhysicalPortName,
         plioName = s"PLIO_${group.effectivePhysicalPortName}",
@@ -111,12 +114,12 @@ object ProjectHeaderTemplate {
         Seq("public:") ++
         buildPortDeclarations(ports) ++
 		buildPacketSplitterDeclarations(inputGroups) ++
-        outputGroups.map(g => s"  pktmerge<${g.fanIn}> ${g.name}_merge;") ++
+        outputGroups.map(g => s"  pktmerge<${g.plioFanIn}> ${g.effectivePhysicalPortName}_merge;") ++
         Seq("  simpleGraph(){") ++
         Seq("    // PLIOs") ++
         buildPlioCreations(ports) ++
 		buildPacketSplitterCreates(inputGroups) ++
-        outputGroups.map(g => s"    ${g.name}_merge = pktmerge<${g.fanIn}>::create();") ++
+        outputGroups.map(g => s"    ${g.effectivePhysicalPortName}_merge = pktmerge<${g.plioFanIn}>::create();") ++
         Seq("", "    // Kernels") ++
         buildKernelCreates(units, creditBindings) ++
         Seq("", "    // Connections") ++
@@ -129,7 +132,8 @@ object ProjectHeaderTemplate {
     } finally {
       writer.close()
     }
-    if (outputGroups.nonEmpty) {
+    // V11's kernel preparation scripts read this; lane plans use KernelLibrary.
+    if (outputGroups.nonEmpty && !descriptor.usesLanes) {
       val packetRoute = raw".*connect< pktstream > net[0-9]+ \(([A-Za-z0-9_]+)_kernel\.out\[([0-9]+)\], ([A-Za-z0-9_]+)_merge\.in\[([0-9]+)\]\);".r
       val widths = outputGroups.map(g => g.name -> (g.logicalWidth / 32)).toMap
       val functions = units.map(u => u.unitName -> u.functionName).toMap
@@ -519,7 +523,7 @@ object ProjectHeaderTemplate {
 
       groupedOutputGroups.foreach { groupedOutputPorts =>
         val varName = packedOutputVarName(unit, groupedOutputPorts)
-        val packedBits = toSupportedPlioBits(groupedOutputPorts.map { port =>
+        val packedBits = if (descriptor.usesLanes) MergedOutputs.beatBits else toSupportedPlioBits(groupedOutputPorts.map { port =>
           resolvePortWidthBits(
             task = task,
             peIndex = unit.peIndex,
@@ -562,7 +566,7 @@ object ProjectHeaderTemplate {
     }
 
   private def buildPacketSplitterDeclarations(groups: Seq[AIEPlioPhysicalSharingGroupDescriptor]): Seq[String] =
-    groups.map(group => s"  pktsplit<${group.fanIn}> ${group.name}_split;")
+    groups.map(group => s"  pktsplit<${group.plioFanIn}> ${group.effectivePhysicalPortName}_split;")
 
   private def buildPlioCreations(ports: Seq[PortDef]): Seq[String] =
     ports.map { p =>
@@ -571,7 +575,7 @@ object ProjectHeaderTemplate {
     }
 
   private def buildPacketSplitterCreates(groups: Seq[AIEPlioPhysicalSharingGroupDescriptor]): Seq[String] =
-    groups.map(group => s"    ${group.name}_split = pktsplit<${group.fanIn}>::create();")
+    groups.map(group => s"    ${group.effectivePhysicalPortName}_split = pktsplit<${group.plioFanIn}>::create();")
 
   private def buildKernelCreates(
       units: Seq[UnitDef], bindings: Seq[CreditBinding]): Seq[String] = {
@@ -596,14 +600,14 @@ object ProjectHeaderTemplate {
 	  }
 	}.toMap
 
-	descriptor.expandedAiePlioSharingGroups.filter(_.direction == "plToAie").zipWithIndex.foreach { case (group, groupIndex) =>
-	  lines += s"    connect< pktstream > sharedPhysicalNet$groupIndex (${group.effectivePhysicalPortName}.out[0], ${group.name}_split.in[0]);"
+	descriptor.expandedAiePlioSharingGroups.filter(_.direction == "plToAie").distinctBy(_.effectivePhysicalPortName).zipWithIndex.foreach { case (group, groupIndex) =>
+	  lines += s"    connect< pktstream > sharedPhysicalNet$groupIndex (${group.effectivePhysicalPortName}.out[0], ${group.effectivePhysicalPortName}_split.in[0]);"
 	}
 
     val outputRoutes = descriptor.expandedAiePlioSharingGroups.filter(_.direction == "aieToPl")
       .flatMap(g => g.members.zipWithIndex.map { case (member, index) => member -> (g, index) }).toMap
-    descriptor.expandedAiePlioSharingGroups.filter(_.direction == "aieToPl").zipWithIndex.foreach { case (group, index) =>
-      lines += s"    connect< pktstream > sharedOutputNet$index (${group.name}_merge.out[0], ${group.effectivePhysicalPortName}.in[0]);"
+    descriptor.expandedAiePlioSharingGroups.filter(_.direction == "aieToPl").distinctBy(_.effectivePhysicalPortName).zipWithIndex.foreach { case (group, index) =>
+      lines += s"    connect< pktstream > sharedOutputNet$index (${group.effectivePhysicalPortName}_merge.out[0], ${group.effectivePhysicalPortName}.in[0]);"
     }
 
     units.foreach { u =>
@@ -663,7 +667,7 @@ object ProjectHeaderTemplate {
           val plioVar = s"${u.unitName}_$port"
           sharedMemberRoutes.get(plioVar) match {
             case Some((group, branchIndex)) =>
-              lines += s"    connect< pktstream, stream > net$net (${group.name}_split.out[$branchIndex], ${u.unitName}_kernel.in[$inIdx]);"
+              lines += s"    connect< pktstream, stream > net$net (${group.effectivePhysicalPortName}_split.out[${group.branchOffset + branchIndex}], ${u.unitName}_kernel.in[$inIdx]);"
               // Equal depth requests on packet-split branches can be merged by
               // aiecompiler. Distinct depths keep each receive slot on its
               // own FIFO; the routed-FIFO gate verifies the actual resources.
@@ -683,7 +687,7 @@ object ProjectHeaderTemplate {
           val plioVar = s"${u.unitName}_$port"
           val consolidatedIdx = portToConsolidatedIndex(port)
           val route = outputRoutes.get(plioVar)
-          val dest = route.map { case (group, branch) => s"${group.name}_merge.in[$branch]" }.getOrElse(s"${plioVar}.in[0]")
+          val dest = route.map { case (group, branch) => s"${group.effectivePhysicalPortName}_merge.in[${group.branchOffset + branch}]" }.getOrElse(s"${plioVar}.in[0]")
           val kind = if (route.nonEmpty) "pktstream" else "stream"
           lines += s"    connect< $kind > net$net (${u.unitName}_kernel.out[$consolidatedIdx], $dest);"
           net += 1
@@ -696,7 +700,7 @@ object ProjectHeaderTemplate {
         val packedVarName = packedOutputVarName(u, groupedOutputPorts)
         portToConsolidatedIndex.get(groupRepr).foreach { consolidatedIdx =>
           val route = outputRoutes.get(packedVarName)
-          val dest = route.map { case (group, branch) => s"${group.name}_merge.in[$branch]" }.getOrElse(s"${packedVarName}.in[0]")
+          val dest = route.map { case (group, branch) => s"${group.effectivePhysicalPortName}_merge.in[${group.branchOffset + branch}]" }.getOrElse(s"${packedVarName}.in[0]")
           val kind = if (route.nonEmpty) "pktstream" else "stream"
           lines += s"    connect< $kind > net$net (${u.unitName}_kernel.out[$consolidatedIdx], $dest);"
           net += 1

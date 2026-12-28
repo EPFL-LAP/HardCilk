@@ -14,8 +14,8 @@ class V5CreditCounter(
     coalesceAtCapacity: Boolean = false
 ) extends Module {
   private val laneCount = laneCapacities.length
-  require(laneCount >= 2 && laneCount <= 32,
-    "V5 credit lane count must be in [2, 32]")
+  require(laneCount >= 1 && laneCount <= 32,
+    "V5 credit lane count must be in [1, 32]")
   require(laneInitialCredits.length == laneCount,
     "V5 initial-credit vector must match the lane count")
   require(laneCapacities.forall(_ > 0),
