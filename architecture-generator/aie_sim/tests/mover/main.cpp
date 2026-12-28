@@ -23,6 +23,7 @@ int main(int argc, char **argv) {
   uint64_t from = memory->allocateMemFPGA(data.size() * 4, 4096), to = memory->allocateMemFPGA(data.size() * 4, 4096);
   uint64_t done = memory->allocateMemFPGA(32, 32);
   memory->copyToDevice(from, reinterpret_cast<uint8_t *>(data.data()), data.size() * 4);
+  memory->copyToDevice(to, reinterpret_cast<uint8_t *>(copied.data()), copied.size() * 4);
   uint32_t counter[8] = {tasks + 1};
   memory->copyToDevice(done, reinterpret_cast<uint8_t *>(counter), 32);
   std::vector<Task> roots;

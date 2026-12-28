@@ -147,7 +147,9 @@ def check_order(item, out):
     orders = []
     for i, descriptor in enumerate(versions):
         stem = f"{re.sub(r'[^a-z]+', '_', name)}_{i}"
-        generate_aie(stem, descriptor, out)
+        r = generate_aie(stem, descriptor, out)
+        if r.returncode:
+            return name, "GENERATION FAILED\n" + (r.stdout + r.stderr)[-500:]
         aie = out / "aie" / f"{stem}_hardcilk_output/software/aie_{stem}/src/aie"
         orders.append(re.sub(r"\w+ \*", "", (aie / "hardcilk/prototypes.h").read_text()))
     return name, "ok" if orders[0] == orders[1] else f"{orders}"

@@ -357,7 +357,10 @@ std::shared_ptr<Memory> open(const Options &options) {
 }
 
 void finish() {
-  while (now - lastProgressCycle < 5000) tick();
+  auto memoryBusy = [] {
+    return std::any_of(masters.begin(), masters.end(), [](const Master &m) { return !m.reads.empty() || !m.writes.empty() || !m.responses.empty(); });
+  };
+  while (now - lastProgressCycle < 5000 || (memoryBusy() && now - lastProgressCycle < 200000)) tick();
   for (auto &n : nodes)
     for (auto &c : n->in)
       if (c && !c->q.empty() && n->kind != Node::Kernel) fail("words left in " + c->name);
