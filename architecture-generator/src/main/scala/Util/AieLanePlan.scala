@@ -4,6 +4,11 @@ import Descriptors._
 import aiehelpers.{StreamSplitterDataRoute, StreamSplitterGroup, StreamSplitterPlan}
 
 object AieLanePlan {
+  /** Streams per input PLIO that aiecompiler 2022.2 routed in every trial. An AIE
+    * switch port matches packets with four slots, which wider splits can exhaust.
+    */
+  val reliableSplit = 4
+
   /** A PL-to-AIE input of a kernel. `producer` is the reading sub-PE of a read response. */
   case class InPort(name: String, width: Int, kind: String, producer: String = "", streamMode: Boolean = false)
 
@@ -62,6 +67,9 @@ class AieLanePlan(view: FullSysGenDescriptor) {
     explicit ++ default
   }
   plios.foreach(checkLanes)
+  plios.filter(p => p.ins.nonEmpty && p.branches > AieLanePlan.reliableSplit).foreach(p => println(
+    s"[AieLanePlan] Warning: plioSharing '${p.entry.label}' splits one PLIO into ${p.branches} AIE streams. " +
+      s"aiecompiler 2022.2 often fails to route more than ${AieLanePlan.reliableSplit} (error 77-4394); use fewer lanes if it does."))
 
   private val inputGroups: List[AIEPlioPhysicalSharingGroupDescriptor] =
     plios.filter(p => p.shared && p.ins.nonEmpty).flatMap(buildInputGroups).toList
@@ -268,8 +276,7 @@ class AieLanePlan(view: FullSysGenDescriptor) {
       val limit = 40 - p.branches
       val wantedUnits = if (isHardCilk) 1 else if (port.streamMode) 2 else 4
       val fifo = if (p.entry.fifoWords > 0) p.entry.fifoWords else math.max(unit, math.min(limit, math.max(4, unit * wantedUnits)))
-      require(fifo >= unit && fifo <= limit,
-        s"$label: '${port.name}' needs a receive FIFO of $unit to $limit words with ${p.branches} streams on the PLIO, not $fifo. Use fewer lanes")
+      require(fifo >= unit, s"$label: fifoWords ($fifo) must hold a whole receive unit of '${port.name}', $unit words")
       // By default a lane holds one task, so tasks do not wait behind a busy lane.
       val credits = if (isHardCilk && p.entry.fifoWords == 0) 1 else fifo / unit
 

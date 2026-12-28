@@ -124,7 +124,7 @@
         "fib.taskIn",
         "fib.closureIn"
       ],
-      "lanes": 4
+      "lanes": 2
     },
     {
       "ports": [
