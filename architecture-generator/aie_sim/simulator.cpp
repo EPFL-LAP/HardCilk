@@ -126,7 +126,7 @@ struct Master {
   struct Write { uint64_t addr, id, due, bytes; int beats; };
   std::deque<Read> reads; std::deque<Write> writes, responses;
   bool rv = false, bv = false, arr = false, awr = false, wr = false;
-  uint32_t rbuf[8]; uint64_t readBeats = 0, writeBeats = 0;
+  uint32_t rbuf[8]; uint64_t readBeats = 0, writeBeats = 0, bursts = 0, inFlight = 0;
 };
 static std::vector<Stream> streams;
 static std::vector<Master> masters;
@@ -177,7 +177,7 @@ static void tick() {
     }
   }
   for (auto &m : masters) {
-    m.arr = m.reads.size() < 8 && rng() % 8; m.awr = m.writes.size() < 8 && rng() % 8; m.wr = !m.writes.empty() && rng() % 8;
+    m.arr = m.reads.size() < 64 && rng() % 8; m.awr = m.writes.size() < 64 && rng() % 8; m.wr = !m.writes.empty() && rng() % 8;
     m.arready(m.arr); m.awready(m.awr); m.wready(m.wr);
     if (!m.rv && !m.reads.empty() && m.reads.front().due <= now && rng() % 8) {
       auto &r = m.reads.front();
@@ -233,7 +233,8 @@ static void tick() {
   }
   for (size_t i = 0; i < masters.size(); ++i) {
     auto &m = masters[i]; auto &b = buses[i];
-    if (b.ar) { checkBurst(m.name, b.ara, b.arl, b.ars); m.reads.push_back({b.ara, b.ari, now + opt.memoryLatency + rng() % 20, 1ull << b.ars, int(b.arl)}); }
+    m.inFlight += m.reads.size();
+    if (b.ar) { ++m.bursts; checkBurst(m.name, b.ara, b.arl, b.ars); m.reads.push_back({b.ara, b.ari, now + opt.memoryLatency + rng() % 20, 1ull << b.ars, int(b.arl)}); }
     if (b.aw) { checkBurst(m.name, b.awa, b.awl, b.aws); m.writes.push_back({b.awa, b.awi, 0, 1ull << b.aws, int(b.awl)}); }
     if (b.r) {
       auto &r = m.reads.front(); ++m.readBeats;
@@ -361,8 +362,11 @@ void finish() {
     for (auto &c : n->in)
       if (c && !c->q.empty() && n->kind != Node::Kernel) fail("words left in " + c->name);
   printf("finished after %lu cycles\n", (unsigned long)now);
+  for (auto &n : nodes)
+    if (n->kind == Node::Kernel)
+      for (auto &c : n->in) printf("  %-50s %8lu words\n", c->name.c_str(), (unsigned long)c->words);
   for (auto &s : streams) printf("  %-50s %8lu beats\n", s.name.c_str(), (unsigned long)s.beats);
-  for (auto &m : masters) printf("  %-50s %8lu read, %lu written beats\n", m.name.c_str(), (unsigned long)m.readBeats, (unsigned long)m.writeBeats);
+  for (auto &m : masters) printf("  %-50s %8lu read, %lu written beats, %.1f reads in flight\n", m.name.c_str(), (unsigned long)m.readBeats, (unsigned long)m.writeBeats, double(m.inFlight) / now);
 }
 } // namespace sim
 

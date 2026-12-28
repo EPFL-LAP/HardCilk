@@ -20,6 +20,7 @@ struct Channel {
   std::deque<Word> q;
   size_t capacity = 4;
   std::string name;
+  uint64_t words = 0;                // consumed by a kernel
   bool full() const { return q.size() >= capacity; }
 };
 void yield();                       // give up this AIE step
@@ -53,6 +54,7 @@ inline uint32 readincr(input_stream_uint32 *s, bool &last) {
   while (s->c->q.empty()) sim::yield();
   sim::Word w = s->c->q.front();
   s->c->q.pop_front();
+  ++s->c->words;
   ++sim::progress;
   last = w.last;
   sim::busy();

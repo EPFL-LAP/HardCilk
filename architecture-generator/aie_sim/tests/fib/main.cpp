@@ -12,8 +12,10 @@ struct Fib : hardCilkDriver {
   int run_test_bench() override {
     uint64_t closure = memory_->allocateMemFPGA(32, 32);
     initSystem(std::vector<Task>{{closure + 4, n, {}}}, &written);
+    uint64_t start = sim::cycles();
     startSystem();
     managementLoop();
+    printf("run phase: %lu cycles\n", (unsigned long)(sim::cycles() - start));
     uint32_t result = 0;
     memory_->copyFromDevice(reinterpret_cast<uint8_t *>(&result), closure + 4, 4);
     uint32_t a = 0, b = 1;

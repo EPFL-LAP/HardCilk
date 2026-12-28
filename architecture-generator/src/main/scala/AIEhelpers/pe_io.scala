@@ -375,6 +375,11 @@ class PeIO(
     }
   }
 
+  /** Lanes spread over the available IDs; so do engines that serve all lanes. */
+  private def idGroups(ports: Seq[PeRwPort]): Seq[Int] = ports.zipWithIndex.map { case (port, i) =>
+    (if (usesSharedEngine(subPEs(port.subPEName).rwRequest.get)) i else port.index) % AxiInOrder.idCount
+  }
+
   // Share memory access within each PE, while retaining every task/result port.
   private val groupedMasters = (internalRwPorts ++ sharedRwPorts.groupBy(p => (p.index / lanesPerPE, p.subPEName))
       .toSeq.sortBy(_._1).map(_._2.minBy(_.index)))
@@ -386,7 +391,10 @@ class PeIO(
         wData = ports.map(_.m_axi.cfg.wData).max
       )
       val muxCfg = a4fc.MuxConfig(axiSlaveCfg = slaveCfg, numSlaves = ports.size)
-      val m_axi = IO(a4.Master(muxCfg.axiMasterCfg)).suggestName(s"${groupName}_m_axi")
+      // Merged lanes share the few IDs that the HBM side takes, see AxiInOrder.
+      val reducesIds = lanesPerPE > 1 && muxCfg.axiMasterCfg.wId > AxiInOrder.idBits
+      val masterCfg = if (reducesIds) muxCfg.axiMasterCfg.copy(wId = AxiInOrder.idBits) else muxCfg.axiMasterCfg
+      val m_axi = IO(a4.Master(masterCfg)).suggestName(s"${groupName}_m_axi")
 
       if (ports.size == 1) {
         ports.head.m_axi :=> m_axi.asFull
@@ -406,7 +414,10 @@ class PeIO(
             widthConverter.m_axi :=> slave
           }
         }
-        memoryMux.m_axi :=> m_axi.asFull
+        val merged =
+          if (reducesIds) AxiInOrder.reduceIds(memoryMux.m_axi, idGroups(ports), groupName)
+          else memoryMux.m_axi
+        merged :=> m_axi.asFull
       }
       key -> m_axi
     }

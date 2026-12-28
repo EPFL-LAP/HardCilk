@@ -5,6 +5,8 @@ import chisel3.util.{Cat, PriorityEncoder, Queue, log2Ceil, log2Up}
 
 import chext.{elasticnew => e}
 import e.ConnectOp._
+import chext.amba.axi4
+import axi4.Ops._
 import chext.amba.axi4s
 import axi4s.Casts._
 
@@ -301,4 +303,90 @@ class SharedReadEngine(lanes: Int, dataWidth: Int, streamMode: Boolean) extends 
       }
     }
   }
+}
+
+/** Reduces the IDs of merged AXI masters to `AxiInOrder.idBits` bits.
+  *
+  * Merging the lanes of a PE produces more ID bits than the HBM side takes. It
+  * would reduce them with a serializer of four outstanding requests per ID, which
+  * all lanes together would have to share. Here master i (ID i) uses the new ID
+  * `idOf(i)`; responses of one new ID return in request order. Every reader
+  * reserves its response space before it asks (ResponseBuffer), so waiting for an
+  * earlier response cannot block.
+  */
+class AxiInOrder(slaveCfg: axi4.Config, idOf: Seq[Int], outstanding: Int = 32) extends Module {
+  import AxiInOrder.{idBits, idCount}
+  override def desiredName: String = s"AxiInOrder_${slaveCfg.wData}_i${idOf.mkString}"
+  require(slaveCfg.wId > idBits && slaveCfg.read && slaveCfg.write && idOf.forall(_ < idCount))
+
+  val s_axi = IO(axi4.full.Slave(slaveCfg))
+  val m_axi = IO(axi4.full.Master(slaveCfg.copy(wId = idBits)))
+
+  private val newId = VecInit(idOf.map(_.U(idBits.W)))
+
+  /** Remembers the original IDs behind each new ID. */
+  private class IdQueues {
+    val push = e.EWire(UInt(slaveCfg.wId.W))
+    private val queues = Seq.fill(idCount)(Module(new Queue(UInt(slaveCfg.wId.W), outstanding)))
+    queues.zipWithIndex.foreach { case (queue, i) =>
+      queue.io.enq.valid := push.valid && newId(push.bits) === i.U
+      queue.io.enq.bits := push.bits
+      queue.io.deq.ready := false.B
+    }
+    push.ready := VecInit(queues.map(_.io.enq.ready))(newId(push.bits))
+
+    /** Original ID of the oldest request with this new ID; removed when `done`. */
+    def restore(id: UInt, done: Bool): UInt = {
+      queues.zipWithIndex.foreach { case (queue, i) => queue.io.deq.ready := done && id === i.U }
+      VecInit(queues.map(_.io.deq.bits))(id)
+    }
+  }
+  private val readIds = new IdQueues
+  private val writeIds = new IdQueues
+
+  // The ID is stored no later than the request leaves, so a response always finds it.
+  private val ewireAr = e.EWire(m_axi.ar.bits.cloneType)
+  private val ewireAw = e.EWire(m_axi.aw.bits.cloneType)
+  new e.Fork(s_axi.ar, eager = false) {
+    fork { val ar = Wire(m_axi.ar.bits.cloneType); ar := in; ar.id := newId(in.id); ar } :=> ewireAr
+    fork { in.id } :=> readIds.push
+  }
+  new e.Fork(s_axi.aw, eager = false) {
+    fork { val aw = Wire(m_axi.aw.bits.cloneType); aw := in; aw.id := newId(in.id); aw } :=> ewireAw
+    fork { in.id } :=> writeIds.push
+  }
+  e.SourceBuffer(ewireAr, 2) :=> m_axi.ar
+  e.SourceBuffer(ewireAw, 2) :=> m_axi.aw
+  s_axi.w :=> m_axi.w
+
+  new e.Transform(m_axi.r, s_axi.r) {
+    out := in
+    out.id := readIds.restore(in.id, m_axi.r.fire && in.last.asBool)
+  }
+  new e.Transform(m_axi.b, s_axi.b) {
+    out := in
+    out.id := writeIds.restore(in.id, m_axi.b.fire)
+  }
+}
+
+object AxiInOrder {
+  /** ID bits of the HBM mux ports (HasHBMInterconnect). */
+  val idBits = 2
+  val idCount: Int = 1 << idBits
+
+  /** Merges masters into one. `idOf` groups them when there are more than idCount. */
+  def merge(masters: Seq[axi4.full.Interface], idOf: Seq[Int], name: String): axi4.full.Interface = {
+    val mux = Module(new axi4.full.components.Mux(
+      axi4.full.components.MuxConfig(axiSlaveCfg = masters.head.cfg, numSlaves = masters.size))).suggestName(s"${name}Mux")
+    masters.zip(mux.s_axi).foreach { case (master, slave) => master :=> slave }
+    reduceIds(mux.m_axi, idOf, name)
+  }
+
+  def reduceIds(merged: axi4.full.Interface, idOf: Seq[Int], name: String): axi4.full.Interface =
+    if (merged.cfg.wId <= idBits) merged
+    else {
+      val inOrder = Module(new AxiInOrder(merged.cfg, idOf)).suggestName(s"${name}InOrder")
+      merged :=> inOrder.s_axi
+      inOrder.m_axi
+    }
 }

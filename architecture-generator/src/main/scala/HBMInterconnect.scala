@@ -319,12 +319,7 @@ trait HasHBMInterconnect extends Module {
   private def mastersPerPE(taskName: String, kind: String, writeBuffers: Seq[WriteBuffer]): Seq[axi4.full.Interface] =
     writeBuffers.map(_.m_axi.asFull).grouped(fullSysGenDescriptor.lanesPerPE(taskName)).zipWithIndex.map {
       case (Seq(single), _) => single
-      case (lanes, pe) =>
-        val mux = Module(new axi4.full.components.Mux(
-          new axi4.full.components.MuxConfig(axiSlaveCfg = lanes.head.cfg, numSlaves = lanes.size)))
-          .suggestName(s"${taskName}_${pe}_${kind}Mux")
-        lanes.zip(mux.s_axi).foreach { case (lane, slave) => lane :=> slave }
-        mux.m_axi
+      case (lanes, pe) => AxiInOrder.merge(lanes, lanes.indices.map(_ % AxiInOrder.idCount), s"${taskName}_${pe}_$kind")
     }.toSeq
 
   def buildAndConnectHBM(
