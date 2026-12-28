@@ -98,6 +98,20 @@ class SchedulerServer(
 
   val interruptCondition = (enableMfpgaSteal(63) =/= 0.U)
 
+  // A burst must not run past the end of the ring (it does not wrap) and must not
+  // cross a 4 KiB page (AXI rule). The room is computed from the absolute address,
+  // so any entry-aligned ring base works. A push may then write fewer than nBeats
+  // tasks; the rest stay in taskQueueBuffer.
+  require(isPow2(taskWidth / 8) && taskWidth / 8 <= 4096)
+  private def umin(a: UInt, b: UInt): UInt = Mux(a < b, a, b)
+  private def burstRoom(ptr: UInt): UInt = {
+    val addr = (ptr << addrShift) + rAddr
+    val pageRoom = (4096.U(13.W) - addr(11, 0)) >> log2Ceil(taskWidth / 8)
+    umin(umin(pageRoom, nBeats.U), maxLength - ptr)
+  }
+  private val pushLen = burstRoom(fifoTailReg)
+  private val popLen = umin(umin(currLen, nBeats.U), burstRoom(fifoHeadReg))
+
   // queuesUtils register is only done for debugging small number of PEs to check the utilization of local BRAM queues per PE
   if (peCount <= 8) {
     val newQueuesUtil = Wire(UInt(64.W))
@@ -211,7 +225,7 @@ class SchedulerServer(
 
     when(io.write_address.ready) {
       stateReg := state.pushTaskMem
-      memDataCounter := nBeats.U
+      memDataCounter := pushLen
     }
 
   }.elsewhen(stateReg === state.pushTaskMem) {
@@ -240,7 +254,7 @@ class SchedulerServer(
 
     when(io.read_address.ready) {
       stateReg := state.popTaskMem
-      memDataCounter := Mux(currLen < nBeats.U, currLen, nBeats.U)
+      memDataCounter := popLen
     }
 
   }.elsewhen(stateReg === state.popTaskMem) {
@@ -347,7 +361,7 @@ class SchedulerServer(
 
     io.write_address.valid := true.B
     io.write_address.bits := (fifoTailReg << addrShift) + rAddr
-    io.write_burst_len := (nBeats - 1).U // equivalent to 16 values
+    io.write_burst_len := pushLen - 1.U
 
   }.elsewhen(stateReg === state.pushTaskMem) {
 
@@ -361,7 +375,7 @@ class SchedulerServer(
 
     io.read_address.valid := true.B
     io.read_address.bits := (fifoHeadReg << addrShift) + rAddr
-    io.read_burst_len := Mux(currLen < nBeats.U, currLen - 1.U, (nBeats - 1).U)
+    io.read_burst_len := popLen - 1.U
 
   }.elsewhen(stateReg === state.popTaskMem) {
 

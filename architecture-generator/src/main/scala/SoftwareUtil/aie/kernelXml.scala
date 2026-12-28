@@ -177,7 +177,7 @@ object KernelXmlTemplate {
         }
         task.name -> TaskAieEndpointDef(
           defaultOutputEndpoint = orderedSubPEs.last.normalizedName,
-          outputByPort = outputByPort.toMap
+          outputByPort = withMergedOutputEndpoints(task, outputByPort.toMap, orderedSubPEs.last.normalizedName)
         )
       } else {
         task.name -> TaskAieEndpointDef(task.name, Map.empty)
@@ -327,13 +327,13 @@ object KernelXmlTemplate {
 
       if (src.parentType == "HardCilk" && dst.parentType == "PE" && isExternalPE(descriptor, dst.parentName)) {
         ports += TopStreamPortDef(
-          bindPortName = s"BindTo_PE_${dst.parentName}_${dst.parentIndex}_${dst.portType}",
+          bindPortName = s"BindTo_PE_${dst.parentName}_${dst.parentIndex}_${dst.bindPortType}",
           mode = "write_only",
           bitWidth = connection.bitWidth
         )
       } else if (src.parentType == "PE" && dst.parentType == "HardCilk" && isExternalPE(descriptor, src.parentName)) {
         ports += TopStreamPortDef(
-          bindPortName = s"BindTo_PE_${src.parentName}_${src.parentIndex}_${src.portType}",
+          bindPortName = s"BindTo_PE_${src.parentName}_${src.parentIndex}_${src.bindPortType}",
           mode = "read_only",
           bitWidth = connection.bitWidth
         )
@@ -383,7 +383,22 @@ object KernelXmlTemplate {
       }
     }
 
-    ports
+    // A mergedOutputs group is one 128-bit HardCilk input instead of one per member.
+    val mergedPorts = for {
+      task <- descriptor.taskDescriptors.filter(_.peHDLPath.isEmpty)
+      peIndex <- 0 until task.numProcessingElements
+      (group, g) <- task.mergedOutputs.zipWithIndex
+    } yield (
+      group.map(member => s"BindTo_PE_${task.name}_${peIndex}_$member"),
+      TopStreamPortDef(
+        bindPortName = s"BindTo_PE_${task.name}_${peIndex}_${MergedOutputs.portName(g)}",
+        mode = "read_only",
+        bitWidth = MergedOutputs.beatBits
+      )
+    )
+    val replacedPortNames = mergedPorts.flatMap(_._1).toSet
+
+    (ports.filterNot(p => replacedPortNames.contains(p.bindPortName)) ++ mergedPorts.map(_._2))
       .groupBy(_.bindPortName)
       .map { case (_, defs) => defs.maxBy(_.bitWidth) }
       .toSeq
@@ -431,7 +446,7 @@ object KernelXmlTemplate {
       val src = connection.srcPort
       val dst = connection.dstPort
       if (src.parentType == "PE" && dst.parentType == "HardCilk" && isExternalPE(descriptor, src.parentName)) {
-        Some(TaskOutputDef(src.parentName, src.parentIndex, src.portType, connection.bitWidth))
+        Some(TaskOutputDef(src.parentName, src.parentIndex, src.bindPortType, connection.bitWidth))
       } else {
         None
       }
@@ -449,7 +464,12 @@ object KernelXmlTemplate {
       }
     }
 
+    // Members of a mergedOutputs group share one 128-bit stream on the AIE side.
     (directOutputs ++ writeBufferOutputs)
+      .map { out =>
+        val aiePort = aieOutputPortName(descriptor, out.taskName, out.portType)
+        if (aiePort == out.portType) out else out.copy(portType = aiePort, bitWidth = MergedOutputs.beatBits)
+      }
       .groupBy(out => (out.taskName, out.peIndex, out.portType))
       .map { case (_, defs) => defs.maxBy(_.bitWidth) }
       .toSeq

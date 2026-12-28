@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cassert>
+#include <vector>
 #include "hardCilkDriver.h"
 
 
@@ -115,35 +118,44 @@ int hardCilkDriver::managePausedServer()
 
 int hardCilkDriver::manageSchedulerServer(uint64_t base_address, TaskDescriptor taskDescriptor)
 {
-    // Read the rAddress of the scheduler server and the maxLength and write the data in the free memory
+    // The server pauses when a 16-task push no longer fits: currLen + 16 > maxLength,
+    // so the ring is usually not full. Copy only the currLen valid entries, in ring
+    // order starting at the head, into a ring of twice the size.
     uint64_t addr = memory_->readReg64(base_address + scheduler_server_raddr_shift);
     uint64_t maxLength = memory_->readReg64(base_address + scheduler_server_maxLength_shift);
+    uint64_t head = memory_->readReg64(base_address + scheduler_server_fifoHeadReg_shift);
+    uint64_t tail = memory_->readReg64(base_address + scheduler_server_fifoTailReg_shift);
+    uint64_t currLen = memory_->readReg64(base_address + scheduler_server_currLen_shift);
+    const uint64_t entryBytes = taskDescriptor.widthTask / 8;
 
     // Log the information of calling this function
-    std::cout << "Managing scheduler server of task type " << taskDescriptor.name << " at address " << base_address << " with rAddress " << addr << " and maxLength " << maxLength << std::endl;
-
-    //freed_mem_blocks.push_back(freedMemBlock{addr, maxLength * taskDescriptor.widthTask / 8}); // Free the memory and write it in bytes.
+    std::cout << "Managing scheduler server of task type " << taskDescriptor.name << " at address " << base_address << " with rAddress " << addr << " and maxLength " << maxLength
+              << " (head " << head << ", tail " << tail << ", currLen " << currLen << ")" << std::endl;
+    assert(currLen <= maxLength && head < maxLength);
 
     // Allocate double the maxLength of the scheduler server
-    uint64_t new_addr = memory_->allocateMemFPGA(2 * maxLength * taskDescriptor.widthTask / 8, taskDescriptor.widthTask / 8);
+    uint64_t newMaxLength = 2 * maxLength;
+    uint64_t new_addr = memory_->allocateMemFPGA(newMaxLength * entryBytes, 4096);
 
-    // Read the data from the scheduler server to the cpu
-    void *data = malloc(maxLength * taskDescriptor.widthTask / 8);
-    memory_->copyFromDevice(reinterpret_cast<uint8_t *>(data), addr, maxLength * taskDescriptor.widthTask / 8);
+    // The server writes 16-task bursts at the tail and does not wrap inside a burst,
+    // so keep the tail a multiple of 16: start the copied entries at `pad`.
+    const uint64_t nBeats = 16;
+    uint64_t pad = (nBeats - currLen % nBeats) % nBeats;
 
-    // Write the data to the new address
-    memory_->copyToDevice(new_addr, reinterpret_cast<const uint8_t *>(data), maxLength * taskDescriptor.widthTask / 8);
+    std::vector<uint8_t> data(currLen * entryBytes);
+    uint64_t first = std::min(currLen, maxLength - head);
+    if (first)
+        memory_->copyFromDevice(data.data(), addr + head * entryBytes, first * entryBytes);
+    if (currLen > first)
+        memory_->copyFromDevice(data.data() + first * entryBytes, addr, (currLen - first) * entryBytes);
+    if (currLen)
+        memory_->copyToDevice(new_addr + pad * entryBytes, data.data(), currLen * entryBytes);
 
-    // Write the new address to the rAddress register
     memory_->writeReg64(base_address + scheduler_server_raddr_shift, new_addr);
-
-    // Write the new head and tail registers
-    memory_->writeReg64(base_address + scheduler_server_fifoTailReg_shift, maxLength);
-    memory_->writeReg64(base_address + scheduler_server_fifoHeadReg_shift, 0x0);
-    memory_->writeReg64(base_address + scheduler_server_currLen_shift, maxLength);
-
-    // Write the new MaxLength
-    memory_->writeReg64(base_address + scheduler_server_maxLength_shift, maxLength * 2);
+    memory_->writeReg64(base_address + scheduler_server_fifoHeadReg_shift, pad);
+    memory_->writeReg64(base_address + scheduler_server_fifoTailReg_shift, pad + currLen);
+    memory_->writeReg64(base_address + scheduler_server_currLen_shift, currLen);
+    memory_->writeReg64(base_address + scheduler_server_maxLength_shift, newMaxLength);
 
     // Write the rPause register to 0
     memory_->writeReg64(base_address + scheduler_server_rpause_shift, 0x0);
@@ -161,7 +173,7 @@ int hardCilkDriver::manageAllocationServer(uint64_t base_address, TaskDescriptor
     uint64_t addr = memory_->readReg64(base_address + alloc_server_raddr_shift);
 
     // Get the size of the queue from the taskDescriptor
-    int size = taskDescriptor.getCapacityVirtualQueue("allocator");
+    uint64_t size = taskDescriptor.getCapacityVirtualQueue("allocator");
 
     // Log the information of calling this function
     std::cout << "Managing allocation server of task type " << taskDescriptor.name << " at address " << base_address << " with rAddress " << addr << std::endl;
@@ -172,17 +184,17 @@ int hardCilkDriver::manageAllocationServer(uint64_t base_address, TaskDescriptor
     for (auto address : taskDescriptor.mapServerAddressToClosureBaseAddress[base_address])
     {
         // read the whole memory block and check each address
-        char *data = (char *)malloc(address.second * taskDescriptor.widthTask / 8);
-        memory_->copyFromDevice(reinterpret_cast<uint8_t *>(data), address.first, address.second * taskDescriptor.widthTask / 8);
+        char *data = (char *)malloc(uint64_t(address.second) * (taskDescriptor.widthTask / 8));
+        memory_->copyFromDevice(reinterpret_cast<uint8_t *>(data), address.first, uint64_t(address.second) * (taskDescriptor.widthTask / 8));
 
         // iterate over data and check if the value is less than 0
-        for (int i = 0; i < address.second && addresses.size() < size; i++)
+        for (uint64_t i = 0; i < uint64_t(address.second) && addresses.size() < size; i++)
         {
-            int val = *(int *)(data + i * taskDescriptor.widthTask / 8);
+            int val = *(int *)(data + i * (taskDescriptor.widthTask / 8));
             if (val == 0x1000000)
             {
                 // Indication of a freed closure, tagged from the ArgumentNotifier
-                addresses.push_back(address.first + i * taskDescriptor.widthTask / 8);
+                addresses.push_back(address.first + i * (taskDescriptor.widthTask / 8));
             }
         }
     }
@@ -191,12 +203,12 @@ int hardCilkDriver::manageAllocationServer(uint64_t base_address, TaskDescriptor
     if (addresses.size() < size)
     {
         int left_size = size - addresses.size();
-        uint64_t continuation_tasks_holder_addr = memory_->allocateMemFPGA(left_size * taskDescriptor.widthTask / 8, taskDescriptor.widthTask / 8);
+        uint64_t continuation_tasks_holder_addr = memory_->allocateMemFPGA(uint64_t(left_size) * (taskDescriptor.widthTask / 8), taskDescriptor.widthTask / 8);
         taskDescriptor.mapServerAddressToClosureBaseAddress[base_address].push_back(std::pair<uint64_t, int>(continuation_tasks_holder_addr, left_size));
 
         for (auto i = 0; i < left_size; i++)
         {
-            addresses.push_back(continuation_tasks_holder_addr + i * taskDescriptor.widthTask / 8);
+            addresses.push_back(continuation_tasks_holder_addr + uint64_t(i) * (taskDescriptor.widthTask / 8));
         }
     }
 
@@ -232,16 +244,16 @@ int hardCilkDriver::manageMemoryAllocatorServer(uint64_t base_address, TaskDescr
     if (addresses.size() < size)
     {
         int left_size = size - addresses.size();
-        uint64_t continuation_tasks_holder_addr = memory_->allocateMemFPGA(left_size * taskDescriptor.getVirtualEntryWidth("memoryAllocator") / 8, 512);
+        uint64_t continuation_tasks_holder_addr = memory_->allocateMemFPGA(uint64_t(left_size) * (taskDescriptor.getVirtualEntryWidth("memoryAllocator") / 8), 512);
 
-        std::vector<uint8_t> zeros(left_size * taskDescriptor.getVirtualEntryWidth("memoryAllocator") / 8, 0);
+        std::vector<uint8_t> zeros(uint64_t(left_size) * (taskDescriptor.getVirtualEntryWidth("memoryAllocator") / 8), 0);
         memory_->copyToDevice(continuation_tasks_holder_addr, zeros.data(), zeros.size());
 
         taskDescriptor.mapServerAddressToMallocBaseAddress[base_address].push_back(std::pair<uint64_t, int>(continuation_tasks_holder_addr, left_size));
 
         for (auto i = 0; i < left_size; i++)
         {
-            addresses.push_back(continuation_tasks_holder_addr + i * taskDescriptor.getVirtualEntryWidth("memoryAllocator") / 8);
+            addresses.push_back(continuation_tasks_holder_addr + uint64_t(i) * (taskDescriptor.getVirtualEntryWidth("memoryAllocator") / 8));
         }
     }
 

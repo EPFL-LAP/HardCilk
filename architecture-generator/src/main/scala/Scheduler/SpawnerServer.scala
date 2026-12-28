@@ -156,6 +156,19 @@ class SpawnerServer(
     rPause := "hFFFFFFFFFFFFFFFF".U(64.W)
   }
 
+  // A burst must not run past the end of the ring (it does not wrap) and must not
+  // cross a 4 KiB page (AXI rule). The room is computed from the absolute address,
+  // so any entry-aligned ring base works.
+  require(isPow2(taskWidth / 8) && taskWidth / 8 <= 4096)
+  private def umin(a: UInt, b: UInt): UInt = Mux(a < b, a, b)
+  private def burstRoom(ptr: UInt): UInt = {
+    val addr = rAddr + (ptr << addrShift)
+    val pageRoom = (4096.U(13.W) - addr(11, 0)) >> log2Ceil(taskWidth / 8)
+    umin(pageRoom, maxLength - ptr)
+  }
+  private val writeBurstLen = umin(umin(queue_write.io.count, queueDepth.U), burstRoom(fifoTailReg))
+  private val readBurstLen = umin(umin(currLen, queueDepth.U), burstRoom(fifoHeadReg))
+
   // Only execute when rPause is 0
   when(rPause === 0.U){
 
@@ -164,15 +177,10 @@ class SpawnerServer(
       io.m_axi.asFull.aw.valid := true.B
       io.m_axi.asFull.aw.bits.addr := rAddr + (fifoTailReg << addrShift)
       
-      writeTasksCounterWriting := queue_write.io.count
-      writeTasksCounterBvalid := queue_write.io.count
+      writeTasksCounterWriting := writeBurstLen
+      writeTasksCounterBvalid := writeBurstLen
 
-      io.m_axi.asFull.aw.bits.len := queue_write.io.count - 1.U
-      when(queue_write.io.count  < queueDepth.U){
-        io.m_axi.asFull.aw.bits.len := queue_write.io.count - 1.U
-      }.otherwise{
-        io.m_axi.asFull.aw.bits.len := (queueDepth.U) - 1.U
-      }
+      io.m_axi.asFull.aw.bits.len := writeBurstLen - 1.U
 
       when(io.m_axi.asFull.aw.ready){
         writeAddressDone := true.B
@@ -210,11 +218,7 @@ class SpawnerServer(
       io.m_axi.asFull.ar.bits.addr := rAddr + (fifoHeadReg << addrShift)
 
 
-      when(currLen < queueDepth.U){
-        io.m_axi.asFull.ar.bits.len := currLen - 1.U
-      }.otherwise{
-        io.m_axi.asFull.ar.bits.len := (queueDepth.U) - 1.U
-      }
+      io.m_axi.asFull.ar.bits.len := readBurstLen - 1.U
 
       
       when(io.m_axi.asFull.ar.ready){

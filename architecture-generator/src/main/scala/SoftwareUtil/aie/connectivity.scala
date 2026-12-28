@@ -170,9 +170,9 @@ object ConnectivityTemplate {
 			val dst = connection.dstPort
 
 			if (src.parentType == "HardCilk" && dst.parentType == "PE" && isExternalPE(descriptor, dst.parentName)) {
-				Some((dst.parentName, dst.parentIndex, dst.portType, false))
+				Some((dst.parentName, dst.parentIndex, dst.bindPortType, false))
 			} else if (src.parentType == "PE" && dst.parentType == "HardCilk" && isExternalPE(descriptor, src.parentName)) {
-				Some((src.parentName, src.parentIndex, src.portType, true))
+				Some((src.parentName, src.parentIndex, src.bindPortType, true))
 			} else {
 				None
 			}
@@ -314,7 +314,7 @@ object ConnectivityTemplate {
 			val src = connection.srcPort
 			val dst = connection.dstPort
 			if (src.parentType == "PE" && dst.parentType == "HardCilk" && isExternalPE(descriptor, src.parentName)) {
-				Some(TaskOutputDef(src.parentName, src.parentIndex, src.portType, connection.bitWidth))
+				Some(TaskOutputDef(src.parentName, src.parentIndex, src.bindPortType, connection.bitWidth))
 			} else {
 				None
 			}
@@ -332,7 +332,12 @@ object ConnectivityTemplate {
 			}
 		}
 
+		// Members of a mergedOutputs group share one 128-bit stream on the AIE side.
 		(directOutputs ++ writeBufferOutputs)
+			.map { out =>
+				val aiePort = aieOutputPortName(descriptor, out.taskName, out.portType)
+				if (aiePort == out.portType) out else out.copy(portType = aiePort, bitWidth = MergedOutputs.beatBits)
+			}
 			.groupBy(out => (out.taskName, out.peIndex, out.portType))
 			.map(_._2.head)
 			.toSeq
@@ -509,7 +514,7 @@ object ConnectivityTemplate {
 					defaultInputEndpoint = orderedSubPEs.head.normalizedName,
 					defaultOutputEndpoint = orderedSubPEs.last.normalizedName,
 					inputByPort = inputByPort.toMap,
-					outputByPort = outputByPort.toMap
+					outputByPort = withMergedOutputEndpoints(task, outputByPort.toMap, orderedSubPEs.last.normalizedName)
 				)
 			} else {
 				task.name -> TaskAieEndpointDef(task.name, task.name, Map.empty, Map.empty)

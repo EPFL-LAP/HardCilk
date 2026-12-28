@@ -5,6 +5,24 @@ import scala.collection.mutable
 
 /** Port selection shared by kernel XML and linker connectivity generation. */
 private[aie] object KernelPortSupport {
+  /** AIE-side name of a task output: a mergedOutputs member is carried by its group's stream. */
+  def aieOutputPortName(descriptor: FullSysGenDescriptor, taskName: String, port: String): String =
+    descriptor.taskDescriptors
+      .find(_.name == taskName)
+      .flatMap(_.mergedGroupOf(port))
+      .map(MergedOutputs.portName)
+      .getOrElse(port)
+
+  /** Adds an endpoint for each merged stream: the endpoint that owns the group's first member. */
+  def withMergedOutputEndpoints(
+      task: TaskDescriptor,
+      outputByPort: Map[String, String],
+      defaultEndpoint: String
+  ): Map[String, String] =
+    outputByPort ++ task.mergedOutputs.zipWithIndex.map { case (group, g) =>
+      MergedOutputs.portName(g) -> outputByPort.getOrElse(group.head, defaultEndpoint)
+    }
+
   def isExternalPE(descriptor: FullSysGenDescriptor, taskName: String): Boolean =
     descriptor.taskDescriptors.exists(task => task.name == taskName && task.peHDLPath.isEmpty)
 

@@ -568,7 +568,9 @@ object VitisModuleFactory {
       ).flatten ++ tdataInterfaces).asInstanceOf[Seq[VitisInterface]]
 
     // Create the config with the interfaces
-    val hasArgumentWriteBuffer_ = taskDescriptor.generateArgOutWriteBuffer && (fullSysGenDescriptor.mFPGASimulation || fullSysGenDescriptor.mFPGASynth)
+    // The remote (multi-FPGA) write buffer is only used in mFPGA builds, but the
+    // argument write buffer needs its data width whenever it is generated.
+    val hasRemoteWriteBuffer_ = taskDescriptor.generateArgOutWriteBuffer && (fullSysGenDescriptor.mFPGASimulation || fullSysGenDescriptor.mFPGASynth)
     VitisModuleConfig(
       moduleName,
       config_seq,
@@ -576,8 +578,8 @@ object VitisModuleFactory {
       is_ap_done,
       is_ap_idle,
       is_ap_ready,
-      hasArgumentWriteBuffer_,
-      if(hasArgumentWriteBuffer_) taskDescriptor.argumentSizeList.head else 0,
+      hasRemoteWriteBuffer_,
+      if(taskDescriptor.generateArgOutWriteBuffer) taskDescriptor.argumentSizeList.head else 0,
       taskDescriptor.generateArgOutWriteBuffer
     )
   }

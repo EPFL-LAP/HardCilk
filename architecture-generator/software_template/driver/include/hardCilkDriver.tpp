@@ -95,8 +95,8 @@ template <typename T> int initSystem(std::vector<T> base_task_data, /** A boolea
                 
                 // Create an array of 64 bit addresses that has the addresses of the continuation tasks allocated in the previous step
                 std::vector<uint64_t> addresses;
-                for(auto i = 0; i < taskDescriptor.getCapacityVirtualQueue("allocator"); i++){
-                    uint64_t addr = continuation_tasks_holder_addr + i * taskDescriptor.widthTask/8;
+                for(uint64_t i = 0; i < taskDescriptor.getCapacityVirtualQueue("allocator"); i++){
+                    uint64_t addr = continuation_tasks_holder_addr + i * uint64_t(taskDescriptor.widthTask/8);
                     addr = (addr & ~(0xFULL << 56)) | (static_cast<uint64_t>(fpgaId) << 56); // address space for the fpgaId
                     addresses.push_back(addr);
                 }

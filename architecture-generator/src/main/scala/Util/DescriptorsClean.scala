@@ -13,6 +13,23 @@ object DescriptorLogger {
   val logger: Logger = LoggerFactory.getLogger(this.getClass)
 }
 
+/** Naming shared by the HardCilk top and the AIE project generators for
+  * TaskDescriptor.mergedOutputs groups.
+  */
+object MergedOutputs {
+  /** Width of a merged stream (the AIE PLIO width). */
+  val beatBits: Int = 128
+
+  def portName(group: Int): String = s"merged$group"
+
+  private val pattern = """merged(\d+)""".r
+
+  def groupIndex(port: String): Option[Int] = port match {
+    case pattern(g) => Some(g.toInt)
+    case _          => None
+  }
+}
+
 case class MemSystemDescriptor(
     var schedulerServersBaseAddresses: Seq[Int] = Seq.empty,
     var allocationServersBaseAddresses: Seq[Int] = Seq.empty,
@@ -26,6 +43,12 @@ case class PortDescriptor(
     portType: String,
     portIndex: Int = 0  // Defaulted
 ) {
+  // Name of a PE port at the HardCilk boundary. A PE that spawns several other
+  // task types has one taskOutGlobal per spawned type; the first keeps the
+  // plain name, later ones are suffixed with their index.
+  def bindPortType: String =
+    if (portType == "taskOutGlobal" && portIndex > 0) s"taskOutGlobal_$portIndex" else portType
+
   def validate(): Unit = {
     require(parentType == "HardCilk" || parentType == "PE" || parentType == "mem", s"Invalid parentType: $parentType")
     require(parentIndex >= 0, "parentIndex must be >= 0")
@@ -178,8 +201,19 @@ case class TaskDescriptor(
     generateSpawnNextWriteBuffer: Boolean = false,
     generateArgOutWriteBuffer: Boolean = false,
     argumentSizeList: List[Int] = List(),
+    // Output ports (HardCilk boundary names, see PortDescriptor.bindPortType)
+    // that share one AIE stream. Each group becomes one 128-bit tagged-record
+    // stream, split back into its ports in the PL (Util.TaggedRecordDemux).
+    mergedOutputs: List[List[String]] = List(),
     taskId: Int = 0 // Defaulted
 ) {
+  /** Group index of a merged output port, if the port is merged. */
+  def mergedGroupOf(port: String): Option[Int] =
+    mergedOutputs.indexWhere(_.contains(port)) match {
+      case -1 => None
+      case g  => Some(g)
+    }
+
   // Helper methods are fine to keep here
   def getNumServers(sideType: String): Int = { //
     sidesConfigs.find(_.sideType == sideType).map(_.numVirtualServers).getOrElse(0)
@@ -222,6 +256,16 @@ case class TaskDescriptor(
     if(generateArgOutWriteBuffer) {
       require(!argumentSizeList.isEmpty, s"Task '$name': argumentSizeList must not be empty!")
       require(argumentSizeList.head > 0, s"Task '$name': argumentWidth must be > 0 to has a write buffer!")
+    }
+
+    mergedOutputs.zipWithIndex.foreach { case (group, g) =>
+      require(group.length >= 2, s"Task '$name': mergedOutputs group $g must list at least two ports")
+    }
+    val mergedPorts = mergedOutputs.flatten
+    require(mergedPorts.distinct.length == mergedPorts.length,
+      s"Task '$name': a port appears in more than one mergedOutputs group")
+    if (mergedOutputs.nonEmpty) {
+      require(peHDLPath.isEmpty, s"Task '$name': mergedOutputs applies only to exported (AIE) PEs, but peHDLPath is set")
     }
 
 
@@ -506,6 +550,22 @@ case class FullSysGenDescriptor(
     MemStats(totalAXIPorts, interconnectDescriptorsAggregated)
   }
 
+  /** Output ports of each task under their HardCilk boundary names (bindPortType). */
+  def getTaskOutputBindPortsByTask(): Map[String, Set[String]] = {
+    val outputsByTask = mutable.Map[String, mutable.Set[String]]()
+    getSystemConnectionsDescriptor().connections.foreach { connection =>
+      if (connection.srcPort.parentType == "PE" && connection.dstPort.parentType == "HardCilk") {
+        outputsByTask.getOrElseUpdate(connection.srcPort.parentName, mutable.Set.empty[String]) += connection.srcPort.bindPortType
+      }
+    }
+    taskDescriptors.foreach { task =>
+      val outputSet = outputsByTask.getOrElseUpdate(task.name, mutable.Set.empty[String])
+      if (task.generateArgOutWriteBuffer) outputSet += "argDataOut"
+      if (task.generateSpawnNextWriteBuffer) outputSet += "spawnNext"
+    }
+    outputsByTask.map { case (k, v) => k -> v.toSet }.toMap
+  }
+
   private def getTaskHardCilkPortsByTask(): Map[String, (Set[String], Set[String])] = {
     val inputsByTask = mutable.Map[String, mutable.Set[String]]().withDefaultValue(mutable.Set.empty[String])
     val outputsByTask = mutable.Map[String, mutable.Set[String]]().withDefaultValue(mutable.Set.empty[String])
@@ -589,6 +649,15 @@ case class FullSysGenDescriptor(
       subPEDescriptor.rwRequest.flatMap(_.nextsubPE).foreach { nextSubPE =>
         require(subPEList.contains(nextSubPE),
           s"subPE '$subPEName': nextsubPE '$nextSubPE' is not defined in subPEList")
+      }
+    }
+
+    val outputBindPortsByTask = getTaskOutputBindPortsByTask()
+    taskDescriptors.foreach { task =>
+      task.mergedOutputs.flatten.foreach { port =>
+        require(outputBindPortsByTask.getOrElse(task.name, Set.empty[String]).contains(port),
+          s"Task '${task.name}': mergedOutputs lists '$port', but the task has no such output port. " +
+          s"Available: ${outputBindPortsByTask.getOrElse(task.name, Set.empty[String]).toList.sorted.mkString(",")}")
       }
     }
 

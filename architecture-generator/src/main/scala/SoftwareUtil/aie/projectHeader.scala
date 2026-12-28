@@ -132,7 +132,7 @@ object ProjectHeaderTemplate {
               } ++ {
                 if (taskOutputOwnerByPort.get("taskOut").contains(subPE.name)) Seq("taskOut") else Seq.empty
               }
-              uniquePreserveOrder(forwarded ++ exported)
+              applyMergedOutputs(task, s"${subPE.normalizedName}$peSuffix", isLast, uniquePreserveOrder(forwarded ++ exported))
             }
 
             val rwIn = incomingReadPortsBySubPE.getOrElse(subPE.name, Seq.empty)
@@ -156,7 +156,7 @@ object ProjectHeaderTemplate {
           }
         } else {
           val taskInputs = uniquePreserveOrder(Seq("taskIn") ++ hardInputs.filterNot(_ == "taskIn"))
-          val taskOutputs = uniquePreserveOrder(hardOutputs)
+          val taskOutputs = applyMergedOutputs(task, s"${task.name}$peSuffix", isLast = true, uniquePreserveOrder(hardOutputs))
 
           units += UnitDef(
             unitName = s"${task.name}$peSuffix",
@@ -178,6 +178,30 @@ object ProjectHeaderTemplate {
     units.toSeq
   }
 
+  /** Replaces the members of each mergedOutputs group by the group's stream
+    * (MergedOutputs.portName). A group must belong to one unit, and that unit
+    * must end its chain, so the stream goes to the HardCilk demux directly.
+    */
+  private def applyMergedOutputs(
+      task: TaskDescriptor,
+      unitName: String,
+      isLast: Boolean,
+      outputs: Seq[String]
+  ): Seq[String] = {
+    val mergedStreams = task.mergedOutputs.zipWithIndex.flatMap { case (group, g) =>
+      val owned = group.filter(outputs.contains)
+      if (owned.isEmpty) None
+      else {
+        require(owned.length == group.length,
+          s"Task '${task.name}': unit '$unitName' owns ${owned.mkString(",")} but not all of mergedOutputs group $g (${group.mkString(",")})")
+        require(isLast,
+          s"Task '${task.name}': mergedOutputs group $g is owned by '$unitName', which is not the last unit of its chain")
+        Some(MergedOutputs.portName(g))
+      }
+    }
+    outputs.filterNot(p => task.mergedGroupOf(p).isDefined) ++ mergedStreams
+  }
+
   private def buildHardCilkPortsByTaskPe(
       descriptor: FullSysGenDescriptor
   ): Map[(String, Int), (Seq[String], Seq[String])] = {
@@ -191,11 +215,11 @@ object ProjectHeaderTemplate {
       if (src.parentType == "HardCilk" && dst.parentType == "PE") {
         val key = (dst.parentName, dst.parentIndex)
         val buf = inPorts.getOrElseUpdate(key, mutable.ArrayBuffer[String]())
-        buf += dst.portType
+        buf += dst.bindPortType
       } else if (src.parentType == "PE" && dst.parentType == "HardCilk") {
         val key = (src.parentName, src.parentIndex)
         val buf = outPorts.getOrElseUpdate(key, mutable.ArrayBuffer[String]())
-        buf += src.portType
+        buf += src.bindPortType
       }
     }
 
@@ -231,9 +255,9 @@ object ProjectHeaderTemplate {
       val dst = connection.dstPort
 
       if (src.parentType == "HardCilk" && dst.parentType == "PE") {
-        widths((dst.parentName, dst.parentIndex, dst.portType)) = connection.bitWidth
+        widths((dst.parentName, dst.parentIndex, dst.bindPortType)) = connection.bitWidth
       } else if (src.parentType == "PE" && dst.parentType == "HardCilk") {
-        widths((src.parentName, src.parentIndex, src.portType)) = connection.bitWidth
+        widths((src.parentName, src.parentIndex, src.bindPortType)) = connection.bitWidth
       }
     }
 
@@ -579,9 +603,11 @@ object ProjectHeaderTemplate {
     orderByReferenceThenName(ports, order)
   }
 
+  // Kernel output order: known ports, other ports by name, then merged streams by group.
   private def orderTaskOutputPorts(ports: Seq[String]): Seq[String] = {
     val order = Seq("taskOutInternal", "taskOut", "taskOutGlobal", "argOut", "closureOut", "mallocOut", "argDataOut", "spawnNext")
-    orderByReferenceThenName(ports, order)
+    val (merged, others) = uniquePreserveOrder(ports).partition(p => MergedOutputs.groupIndex(p).isDefined)
+    orderByReferenceThenName(others, order) ++ merged.sortBy(p => MergedOutputs.groupIndex(p).get)
   }
 
   private def orderByReferenceThenName(ports: Seq[String], order: Seq[String]): Seq[String] = {
@@ -645,7 +671,7 @@ object ProjectHeaderTemplate {
       val src = connection.srcPort
       val dst = connection.dstPort
       if (src.parentType == "PE" && dst.parentType == "HardCilk") {
-        Some(TaskOutputDef(src.parentName, src.parentIndex, src.portType, connection.bitWidth))
+        Some(TaskOutputDef(src.parentName, src.parentIndex, src.bindPortType, connection.bitWidth))
       } else {
         None
       }
@@ -747,6 +773,8 @@ object ProjectHeaderTemplate {
     } else if (portName.startsWith("readStream") && portName.endsWith("In")) {
       val dataSize = extractWidthOrDefault(portName, 128)
       toSupportedPlioBits(dataSize)
+    } else if (MergedOutputs.groupIndex(portName).isDefined) {
+      MergedOutputs.beatBits
     } else {
       val metadataWidth = portBitWidthsByTaskPePort.get((task.name, peIndex, portName))
       val fallbackWidth = portName match {

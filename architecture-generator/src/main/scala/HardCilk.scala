@@ -10,6 +10,8 @@ import Util.HardCilkUtil._
 import Util.RemoteStreamToMem
 
 import chext.amba.axi4
+import chext.amba.axi4s
+import axi4s.Casts._
 import axi4.Ops._
 import axi4.lite.components._
 
@@ -137,7 +139,18 @@ class HardCilk(
       println(s"[CleanHardCilk] Exporting ${portsToExport.length} ports for missing PEs...")
     }
 
-    for (port <- portsToExport) {
+    // PE outputs listed in a task's mergedOutputs arrive on one shared stream.
+    def mergedGroupOf(port: PortToExport): Option[Int] =
+      if (port.isSource) None
+      else fullSysGenDescriptor.taskDescriptors
+        .find(_.name == port.pePortDescriptor.parentName)
+        .flatMap(_.mergedGroupOf(port.pePortDescriptor.bindPortType))
+
+    val (mergedPorts, directPorts) = portsToExport.partition(p => mergedGroupOf(p).isDefined)
+
+    exportMergedPEPorts(mergedPorts, mergedGroupOf(_).get, scheds, allocs, notifiers, memAllocs, pes, spawnNextWBs, sendArgumentWBs)
+
+    for (port <- directPorts) {
       val subPortDesc = port.subsystemPortDescriptor
       val pePortDesc = port.pePortDescriptor
 
@@ -150,7 +163,7 @@ class HardCilk(
       */
 
       val newIO = IO(chiselTypeOf(subsystemPort))
-      val ioName = f"BindTo_PE_${pePortDesc.parentName}_${pePortDesc.parentIndex}_${pePortDesc.portType}"
+      val ioName = f"BindTo_PE_${pePortDesc.parentName}_${pePortDesc.parentIndex}_${pePortDesc.bindPortType}"
       newIO.suggestName(ioName)
       println(s"  ... exporting ${ioName}")
 
@@ -165,6 +178,69 @@ class HardCilk(
           ioName, hdlinfo.PortDirection.output, hdlinfo.PortKind.data, associatedClock = "clock"
         )
       }
+    }
+  }
+
+  /** Exports each mergedOutputs group of a PE as one 128-bit stream and splits
+    * it to the group's subsystem ports with a TaggedRecordDemux. The destination
+    * index of a record is the port's position in the group.
+    */
+  private def exportMergedPEPorts(
+      ports: Seq[PortToExport],
+      groupOf: PortToExport => Int,
+      scheds: Map[String, Scheduler],
+      allocs: Map[String, Allocator],
+      notifiers: Map[String, ArgumentNotifier],
+      memAllocs: Map[String, Allocator],
+      pes: Map[String, Seq[VitisWriteBufferModule]],
+      spawnNextWBs: Map[String, Seq[WriteBuffer]],
+      sendArgumentWBs: Map[String, Seq[WriteBuffer]]
+  ): Unit = {
+    val byGroup = ports.groupBy(p => (p.pePortDescriptor.parentName, p.pePortDescriptor.parentIndex, groupOf(p)))
+
+    for (((taskName, peIndex, group), groupPorts) <- byGroup.toSeq.sortBy(_._1)) {
+      val task = fullSysGenDescriptor.taskDescriptors.find(_.name == taskName).get
+      val members = task.mergedOutputs(group)
+      val portByName = groupPorts.map(p => p.pePortDescriptor.bindPortType -> p).toMap
+      require(groupPorts.length == portByName.size,
+        s"Task '$taskName' PE $peIndex: mergedOutputs group $group has duplicate exported ports")
+      val missing = members.filterNot(portByName.contains)
+      require(missing.isEmpty,
+        s"Task '$taskName' PE $peIndex: mergedOutputs group $group lists ${missing.mkString(",")}, which HardCilk does not export")
+
+      val sinks = members.map { member =>
+        val desc = portByName(member).subsystemPortDescriptor
+        getPhysicalPort(desc, scheds, allocs, notifiers, memAllocs, pes, spawnNextWBs, sendArgumentWBs) match {
+          case p: axi4s.Interface => p
+          case other => throw new IllegalArgumentException(
+            s"Task '$taskName' PE $peIndex: merged port '$member' is not an AXI4-Stream port (${other.getClass.getSimpleName})")
+        }
+      }
+
+      val demux = Module(new Util.TaggedRecordDemux(
+        Util.TaggedRecordDemuxConfig(sinks.map(_.cfg.wData), MergedOutputs.beatBits)
+      ))
+      demux.suggestName(s"mergedDemux_${taskName}_${peIndex}_$group")
+
+      val ioName = s"BindTo_PE_${taskName}_${peIndex}_${MergedOutputs.portName(group)}"
+      val newIO = IO(axi4s.Slave(axi4s.Config(wData = MergedOutputs.beatBits, onlyRV = true)))
+      newIO.suggestName(ioName)
+      println(s"  ... exporting ${ioName} -> ${members.mkString(",")}")
+
+      newIO.asLite :=> demux.s_axis.asLite
+      demux.m_axis.zip(sinks).foreach { case (m, sink) =>
+        m.asLite :=> sink.asLite
+        sink.TSTRB.foreach(x => x := ~0.U(x.getWidth.W))
+        sink.TKEEP.foreach(x => x := ~0.U(x.getWidth.W))
+        sink.TLAST.foreach(_ := true.B)
+        sink.TID.foreach(_ := 0.U)
+        sink.TDEST.foreach(_ := 0.U)
+        sink.TUSER.foreach(_ := 0.U)
+      }
+
+      exportedPeHdlinfoPorts += hdlinfo.Port(
+        ioName, hdlinfo.PortDirection.input, hdlinfo.PortKind.data, associatedClock = "clock"
+      )
     }
   }
 
