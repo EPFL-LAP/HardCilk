@@ -50,7 +50,9 @@ case class ResponseBufferConfig(
     val bufLengthR: Int = 2,
     val bufLengthB: Int = 2,
     val writePassThrough: Boolean = false,
-    val readPassThrough: Boolean = false
+    val readPassThrough: Boolean = false,
+    // Store buffered R beats in synchronous-read memory (block RAM capable).
+    val useSyncReadMemR: Boolean = false
 ) {
   require(bufLengthR >= 2)
   require(bufLengthB >= 2)
@@ -76,7 +78,7 @@ class ResponseBuffer(val cfg: ResponseBufferConfig) extends Module {
       fire { ctrR.up(len) }
     }
 
-    val connect0 = new elastic.Connect(elastic.SourceBuffer(m_axi.r, bufLengthR), s_axi.r) {
+    val connect0 = new elastic.Connect(elastic.SourceBuffer(m_axi.r, bufLengthR, useSyncReadMem = useSyncReadMemR), s_axi.r) {
       fire { ctrR.down(1.U) }
     }
   }

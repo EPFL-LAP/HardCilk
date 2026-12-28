@@ -248,6 +248,69 @@ trait HasHBMInterconnect extends Module {
    * This method is now part of the trait. It contains the exact logic
    * moved from CleanHardCilk.scala.
    */
+  /** One AXI master carrying `readPort`'s AR/R and `writePort`'s AW/W/B.
+    *
+    * Used when one source only reads and the other only writes, so no
+    * arbitration is needed: AXI read and write channels are independent.
+    * Writes use the low ID values of the merged ID space.
+    */
+  private def mergeReadAndWrite(
+      readPort: axi4.full.Interface,
+      writePort: axi4.full.Interface,
+      name: String
+  ): axi4.full.Interface = {
+    val rc = readPort.cfg
+    val wc = writePort.cfg
+    require(rc.read && rc.write && wc.read && wc.write, s"merge $name: expected read-write AXI configs")
+    require(rc.wAddr == wc.wAddr && rc.wData == wc.wData && rc.wId >= wc.wId,
+      s"merge $name: incompatible configs $rc and $wc")
+    require(rc.wUserAW == wc.wUserAW && rc.wUserW == wc.wUserW && rc.wUserB == wc.wUserB,
+      s"merge $name: user widths differ")
+
+    val merged = Wire(axi4.Master(rc)).suggestName(s"${name}_mergedReadWrite_m_axi").asFull
+
+    readPort.ar :=> merged.ar
+    merged.r :=> readPort.r
+
+    new e.Transform(writePort.aw, merged.aw) {
+      out.id := in.id
+      out.addr := in.addr
+      out.len := in.len
+      out.size := in.size
+      out.burst := in.burst
+      out.lock := in.lock
+      out.cache := in.cache
+      out.prot := in.prot
+      out.qos := in.qos
+      out.region := in.region
+      out.user := in.user
+    }
+    new e.Transform(writePort.w, merged.w) {
+      out.data := in.data
+      out.strb := in.strb
+      out.last := in.last
+      out.user := in.user
+    }
+    new e.Transform(merged.b, writePort.b) {
+      out.id := in.id.asTypeOf(out.id)
+      out.resp := in.resp
+      out.user := in.user
+    }
+
+    // The read source never writes and the write source never reads.
+    readPort.aw.ready := false.B
+    readPort.w.ready := false.B
+    readPort.b.valid := false.B
+    readPort.b.bits := DontCare
+    writePort.ar.ready := false.B
+    writePort.r.valid := false.B
+    writePort.r.bits := DontCare
+    assert(!readPort.aw.valid && !readPort.w.valid, s"$name: read-only source issued a write")
+    assert(!writePort.ar.valid, s"$name: write-only source issued a read")
+
+    merged
+  }
+
   def buildAndConnectHBM(
       peMap: Map[String, Seq[VitisWriteBufferModule]],
       schedulerMap: Map[String, Scheduler],
@@ -262,6 +325,7 @@ trait HasHBMInterconnect extends Module {
     // [This is the code block from CleanHardCilk.scala, line 316 to 512]
 
     val interfacesPE = new ArrayBuffer[axi4.full.Interface]()
+    val mergedWriteBacks = new ArrayBuffer[WriteBuffer]()
 
 
     peMap.foreach { case (taskName, peArray) =>
@@ -281,8 +345,20 @@ trait HasHBMInterconnect extends Module {
       val subPEs = fullSysGenDescriptor.subPEList.filter(_._2.peName == task.name)
       if (subPEs.nonEmpty) {
         val peIO = getOrCreatePeIO(task)
-        peIO.axiMasters.foreach { port =>
-          interfacesPE.addOne(port)
+        // merge_wb pairs PE replica i's single master with write-back i
+        // (LutOpt makes merge_wb imply group_readers).
+        val writeBacks = sendArgumentWBMap.get(task.name)
+          .filter(_ => LutOpt.enabled("merge_wb"))
+          .filter(_.length == peIO.axiMasters.length)
+        require(!LutOpt.enabled("merge_wb") || writeBacks.isDefined || !sendArgumentWBMap.contains(task.name),
+          s"merge_wb for ${task.name} needs one PeIO master per PE (enable group_readers)")
+        peIO.axiMasters.zipWithIndex.foreach { case (port, index) =>
+          writeBacks match {
+            case Some(wbs) =>
+              interfacesPE.addOne(mergeReadAndWrite(port, wbs(index).m_axi.asFull, s"${task.name}_${index}"))
+              mergedWriteBacks += wbs(index)
+            case None => interfacesPE.addOne(port)
+          }
         }
         peIO.rwPorts.foreach { rwPort =>
           println(s"[HBMInterconnect] Adding PE IO ports for task ${rwPort.subPEName}_${rwPort.index}")
@@ -322,7 +398,7 @@ trait HasHBMInterconnect extends Module {
 
     sendArgumentWBMap.foreach {
       case (taskName, wbArray) =>
-        wbArray.foreach { wb =>
+        wbArray.filterNot(mergedWriteBacks.contains).foreach { wb =>
           interfacesPE.addOne(wb.m_axi.asInstanceOf[axi4.RawInterface].asFull)
         }
     }

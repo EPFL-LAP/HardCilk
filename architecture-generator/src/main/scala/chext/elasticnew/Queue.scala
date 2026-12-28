@@ -11,6 +11,7 @@ import chisel3.experimental.requireIsHardware
 import chisel3.experimental.skipPrefix
 
 import chisel3.util.log2Ceil
+import chisel3.util.RegEnable
 
 import chext.elasticnew.{tracking => enTracking}
 import enTracking.Component
@@ -118,6 +119,17 @@ object Queue {
 
     if (count == 0) {
       source :=> sink
+    } else if (useSyncReadMem) {
+      // Synchronous-read storage lets synthesis map deep FIFOs to block RAM
+      // instead of LUTRAM (see SyncReadQueue).
+      require(!pipe && !flow, "useSyncReadMem supports neither pipe nor flow")
+      val queue = skipPrefix { Module(new SyncReadQueue(chiselTypeOf(source.bits), count)) }
+      queue.io.enq.valid := source.valid
+      queue.io.enq.bits := source.bits
+      source.ready := queue.io.enq.ready
+      sink.valid := queue.io.deq.valid
+      sink.bits := queue.io.deq.bits
+      queue.io.deq.ready := sink.ready
     } else {
       val gen = chiselTypeOf(source.bits)
       val queue = skipPrefix { new Queue(gen, count, pipe, flow, useSyncReadMem) }
@@ -217,4 +229,48 @@ class Queue[T <: Data](
       when(sink.ready) { source.ready := true.B }
     }
   }
+}
+
+/** FIFO with synchronous-read storage, so synthesis can use block RAM.
+  *
+  * Same queue semantics as the async version (no pipe/flow): the head entry
+  * is read one cycle ahead, giving full throughput and one extra cycle of
+  * latency through an empty queue. When the slot being read is written in the
+  * same cycle (enqueue into an empty queue, or enqueue and dequeue with one
+  * entry), the written word is forwarded explicitly, so the output never
+  * depends on the RAM's read-during-write behavior (Vivado Synth 8-6430).
+  */
+private class SyncReadQueue[T <: Data](gen: T, entries: Int) extends Module {
+  require(entries >= 2, "SyncReadQueue needs at least two entries")
+  val io = IO(new Bundle {
+    val enq = Flipped(DecoupledIO(gen))
+    val deq = DecoupledIO(gen)
+  })
+
+  private val ram = SyncReadMem(entries, UInt(gen.getWidth.W))
+  private val enqPtr = chisel3.util.Counter(entries)
+  private val deqPtr = chisel3.util.Counter(entries)
+  private val maybeFull = RegInit(false.B)
+  private val ptrMatch = enqPtr.value === deqPtr.value
+  private val empty = ptrMatch && !maybeFull
+  private val full = ptrMatch && maybeFull
+  private val doEnq = io.enq.fire
+  private val doDeq = io.deq.fire
+
+  when(doEnq) {
+    ram.write(enqPtr.value, io.enq.bits.asUInt)
+    enqPtr.inc()
+  }
+  when(doDeq) { deqPtr.inc() }
+  when(doEnq =/= doDeq) { maybeFull := doEnq }
+
+  private val deqPtrNext = Mux(deqPtr.value === (entries - 1).U, 0.U, deqPtr.value + 1.U)
+  private val readAddr = Mux(doDeq, deqPtrNext, deqPtr.value)
+  private val readData = ram.read(readAddr)
+  private val forward = RegNext(doEnq && enqPtr.value === readAddr, false.B)
+  private val forwardData = RegEnable(io.enq.bits.asUInt, doEnq)
+
+  io.deq.bits := Mux(forward, forwardData, readData).asTypeOf(gen)
+  io.deq.valid := !empty
+  io.enq.ready := !full
 }

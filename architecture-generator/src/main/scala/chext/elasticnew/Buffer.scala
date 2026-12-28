@@ -12,11 +12,12 @@ package detail {
         count: Int = 2,
         flow: Boolean = false,
         pipe: Boolean = false,
-        name: String = "leftBuffer"
+        name: String = "leftBuffer",
+        useSyncReadMem: Boolean = false
     )(implicit si: SourceInfo): Interface[T] = {
       uniquePrefix(name) {
         val interface = Wire(chiselTypeOf(source))
-        Queue.between(source, interface, count, flow, pipe, false)
+        Queue.between(source, interface, count, flow, pipe, useSyncReadMem)
 
         interface
       }
@@ -29,11 +30,12 @@ package detail {
         count: Int = 2,
         flow: Boolean = false,
         pipe: Boolean = false,
-        name: String = "rightBuffer"
+        name: String = "rightBuffer",
+        useSyncReadMem: Boolean = false
     )(implicit si: SourceInfo): Interface[T] = {
       uniquePrefix(name) {
         val interface = Wire(chiselTypeOf(sink))
-        Queue.between(interface, sink, count, flow, pipe, false)
+        Queue.between(interface, sink, count, flow, pipe, useSyncReadMem)
 
         interface
       }

@@ -49,17 +49,17 @@ class ReadSingle_Basic(cfg: ReadSingle_Config) extends Module {
     new ldst.Load(
       ldst.LoadConfig(
         axiCfg,
-        numOutstandingTasks = 64
+        numOutstandingTasks = if (LutOpt.enabled("smallbuf")) 16 else 64
       )
     )
   )
 
-  val srcAxisTransform = new e.Transform(sourceTask.asLite, e.SinkBuffer(rd.sourceTask, 512)) {
+  val srcAxisTransform = new e.Transform(sourceTask.asLite, e.SinkBuffer(rd.sourceTask, if (LutOpt.enabled("smallbuf")) 16 else 512, useSyncReadMem = LutOpt.enabled("bram_single"))) {
     out.address := in(addressWidth - 1, 0)
     out.user := 0.U
   }
 
-  val sinkAxisTransform = new e.Transform(rd.sinkResult, e.SinkBuffer(sinkResult.asFull, 512)) {
+  val sinkAxisTransform = new e.Transform(rd.sinkResult, e.SinkBuffer(sinkResult.asFull, if (LutOpt.enabled("smallbuf")) 16 else 512, useSyncReadMem = LutOpt.enabled("bram_single"))) {
     // out := in.data
     out.last := true.B
     out.data := in.data
@@ -69,7 +69,8 @@ class ReadSingle_Basic(cfg: ReadSingle_Config) extends Module {
 
   val respBufferCfg = ResponseBufferConfig(
     axiCfg = axiCfg,
-    bufLengthR = 256
+    bufLengthR = if (LutOpt.enabled("smallbuf")) 16 else 256,
+    useSyncReadMemR = LutOpt.enabled("bram_single")
   )
   val respBuffer = Module(new ResponseBuffer(respBufferCfg))
   rd.m_axi :=> respBuffer.s_axi

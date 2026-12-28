@@ -678,12 +678,16 @@ object KernelXmlTemplate {
       val wbArgDataAxi = if (task.generateArgOutWriteBuffer && !hasPEModule) task.numProcessingElements else 0
       val peIORwAxi =
         if (!hasPEModule) {
-          descriptor.subPEList.values.count(sub => sub.peName == task.name && sub.rwRequest.nonEmpty) * task.numProcessingElements
+          (if (aiehelpers.LutOpt.enabled("group_readers")) math.min(1, descriptor.subPEList.values.count(sub => sub.peName == task.name && sub.rwRequest.nonEmpty))
+          else descriptor.subPEList.values.count(sub => sub.peName == task.name && sub.rwRequest.nonEmpty)) * task.numProcessingElements
         } else {
           0
         }
 
-      peCoreAxi + peSpawnNextAxi + peArgOutAxi + wbSpawnNextAxi + wbArgDataAxi + peIORwAxi
+      // merge_wb: argument write-back shares its PE replica's single PeIO master.
+      val mergedWbArgDataAxi =
+        if (aiehelpers.LutOpt.enabled("merge_wb") && peIORwAxi == wbArgDataAxi) wbArgDataAxi else 0
+      peCoreAxi + peSpawnNextAxi + peArgOutAxi + wbSpawnNextAxi + wbArgDataAxi + peIORwAxi - mergedWbArgDataAxi
     }.sum
   }
 

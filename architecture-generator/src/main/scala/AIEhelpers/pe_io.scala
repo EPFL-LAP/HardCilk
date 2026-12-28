@@ -129,7 +129,8 @@ class PeIO(
       g.subPEName.toLowerCase.replaceAll("[^a-z0-9_]", ""), g.portName))).toSet
 
   private val outputSplitters = outputSplitterGroups.map { group =>
-    val cfg = StreamSplitter_Config(group.outputWidths, shouldBufferOutput = true)
+    val cfg = StreamSplitter_Config(group.outputWidths, shouldBufferOutput = true,
+      shouldBufferInput = !LutOpt.enabled("splitter_lean"))
     val dut = Module(new StreamSplitter_Basic(cfg))
     dut.suggestName(s"${group.endpointName}_${group.peIndex}_streamSplitter")
     val input =
@@ -166,6 +167,12 @@ class PeIO(
     sharingGroups.exists(group => group.sourceKind == AiePlioSourceKind.RwRequest &&
       group.subPEName == subPEName && group.peIndices.contains(index))
 
+  // With group_readers, helper masters stay internal and each PE replica
+  // exports one AXI master (see axiMasters).
+  private def rwMaster(cfg: axi4.Config, name: String): axi4.RawInterface =
+    if (LutOpt.enabled("group_readers")) Wire(axi4.Master(cfg)).suggestName(name)
+    else IO(axi4.Master(cfg)).suggestName(name)
+
   val rwPorts: Seq[PeRwPort] =
     (0 until count).flatMap { index =>
       subPEs.toSeq.sortBy(_._1).flatMap { case (name, descriptor) =>
@@ -192,7 +199,7 @@ class PeIO(
                   Some(external)
                 }
               val m_axi =
-                IO(axi4.Master(cfg.axiCfg)).suggestName(s"${instanceName}_m_axi")
+                rwMaster(cfg.axiCfg, s"${instanceName}_m_axi")
 
               connectRwRequestOutput(
                 name, index, s"readSingle${req.portWidth}Out",
@@ -228,7 +235,7 @@ class PeIO(
                   Some(external)
                 }
               val m_axi =
-                IO(axi4.Master(cfg.axiCfg)).suggestName(s"${instanceName}_m_axi")
+                rwMaster(cfg.axiCfg, s"${instanceName}_m_axi")
 
               connectRwRequestOutput(
                 name, index, s"readStream${req.portWidth}Out",
@@ -253,7 +260,7 @@ class PeIO(
                 (if (isSharedRwRequest(name, index)) Wire(axi4s.Slave(cfg.inputCfg))
                  else IO(axi4s.Slave(cfg.inputCfg)).suggestName(s"${instanceName}_sourceTask"))
               val m_axi =
-                IO(axi4.Master(cfg.axiCfg)).suggestName(s"${instanceName}_m_axi")
+                rwMaster(cfg.axiCfg, s"${instanceName}_m_axi")
 
               connectRwRequestOutput(
                 name, index, s"writeSingle${req.portWidth}Out",
@@ -271,7 +278,33 @@ class PeIO(
     }
 
   val axiMasters: Seq[axi4.full.Interface] =
-    rwPorts.map(_.m_axi.asFull)
+    if (!LutOpt.enabled("group_readers")) rwPorts.map(_.m_axi.asFull)
+    else
+      // Share memory access within each PE replica (as in HardCilk aie-project c7bff99).
+      rwPorts.groupBy(_.index).toSeq.sortBy(_._1).map { case (index, ports) =>
+        val groupName = s"${taskName}_${index}"
+        val slaveCfg = ports.head.m_axi.cfg.copy(wData = ports.map(_.m_axi.cfg.wData).max)
+        val muxCfg = axi4.full.components.MuxConfig(axiSlaveCfg = slaveCfg, numSlaves = ports.size)
+        val m_axi = IO(axi4.Master(muxCfg.axiMasterCfg)).suggestName(s"${groupName}_m_axi")
+        if (ports.size == 1) {
+          ports.head.m_axi :=> m_axi.asFull
+        } else {
+          val memoryMux = Module(new axi4.full.components.Mux(muxCfg)).suggestName(s"${groupName}_memoryMux")
+          ports.zip(memoryMux.s_axi).foreach { case (port, slave) =>
+            if (port.m_axi.cfg == slaveCfg) {
+              port.m_axi :=> slave
+            } else {
+              val widthConverter = Module(new axi4.full.components.ProtocolConverter(
+                axi4.full.components.ProtocolConverterConfig(axiSlaveCfg = port.m_axi.cfg, axiMasterCfg = slaveCfg)
+              )).suggestName(s"${port.instanceName}_widthConverter")
+              port.m_axi :=> widthConverter.s_axi
+              widthConverter.m_axi :=> slave
+            }
+          }
+          memoryMux.m_axi :=> m_axi.asFull
+        }
+        m_axi.asFull
+      }
 
   // Direct task outputs bypass StreamSplitter and memory-request helpers.
   // Decode their credit records before connecting the packetizer credit sinks.

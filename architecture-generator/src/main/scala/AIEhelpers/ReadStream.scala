@@ -61,7 +61,7 @@ class ReadStream_Basic(cfg: ReadStream_Config) extends Module {
       stream.ReadConfig(
         axiCfg,
         resultMode = stream.ReadResultMode.DropEmpty,
-        numOutstandingTasks = 64
+        numOutstandingTasks = if (LutOpt.enabled("smallbuf")) 16 else 64
       )
     )
   )
@@ -95,7 +95,8 @@ class ReadStreamWSplitter_Basic(cfg: ReadStream_Config) extends Module {
   val inner = Module(new ReadStream_Basic(cfg))
   val respBufferCfg = ResponseBufferConfig(
     axiCfg = axiCfg,
-    bufLengthR = 256
+    bufLengthR = 256,
+    useSyncReadMemR = LutOpt.enabled("bram_rbuf")
   )
   val respBuffer = Module(new ResponseBuffer(respBufferCfg))
 
