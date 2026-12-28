@@ -378,9 +378,13 @@ object AxiInOrder {
   def merge(masters: Seq[axi4.full.Interface], idOf: Seq[Int], name: String): axi4.full.Interface = {
     val mux = Module(new axi4.full.components.Mux(
       axi4.full.components.MuxConfig(axiSlaveCfg = masters.head.cfg, numSlaves = masters.size))).suggestName(s"${name}Mux")
-    masters.zip(mux.s_axi).foreach { case (master, slave) => master :=> slave }
+    masters.zip(mux.s_axi).foreach { case (master, slave) => master :=> bufferRequests(slave) }
     reduceIds(mux.m_axi, idOf, name)
   }
+
+  /** Registers the requests into `slave`; data and responses pass through. */
+  def bufferRequests(slave: axi4.full.Interface): axi4.full.Interface =
+    axi4.full.MasterBuffer(slave, axi4.BufferConfig(ar = 2, aw = 2))
 
   def reduceIds(merged: axi4.full.Interface, idOf: Seq[Int], name: String): axi4.full.Interface =
     if (merged.cfg.wId <= idBits) merged

@@ -400,7 +400,9 @@ class PeIO(
         ports.head.m_axi :=> m_axi.asFull
       } else {
         val memoryMux = Module(new a4fc.Mux(muxCfg)).suggestName(s"${groupName}_memoryMux")
-        ports.zip(memoryMux.s_axi).foreach { case (port, slave) =>
+        // With lanes the arbiters get wide: cut the path from one engine through them to another.
+        val muxInputs = if (lanesPerPE > 1) memoryMux.s_axi.map(AxiInOrder.bufferRequests) else memoryMux.s_axi
+        ports.zip(muxInputs).foreach { case (port, slave) =>
           if (port.m_axi.cfg == slaveCfg) {
             port.m_axi :=> slave
           } else {
