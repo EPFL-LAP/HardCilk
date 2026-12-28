@@ -66,8 +66,8 @@ class ReadSingle_Basic(cfg: ReadSingle_Config) extends Module {
     // out := in.data
     out.last := true.B
     out.data := in.data
-    out.strobe := ((1 << (dataWidth / 8)) - 1).U
-    out.keep := ((1 << (dataWidth / 8)) - 1).U
+    out.strobe := ((BigInt(1) << (dataWidth / 8)) - 1).U
+    out.keep := ((BigInt(1) << (dataWidth / 8)) - 1).U
   }
 
   val respBufferCfg = ResponseBufferConfig(

@@ -75,8 +75,8 @@ class ReadStream_Basic(cfg: ReadStream_Config) extends Module {
   val sinkAxisTransform = new e.Transform(rd.sinkResult, e.SinkBuffer(sinkResult.asFull, 16)) {
     out.data := in.data
     out.last := in.last
-    out.strobe := ((1 << (dataWidth / 8)) - 1).U
-    out.keep := ((1 << (dataWidth / 8)) - 1).U
+    out.strobe := ((BigInt(1) << (dataWidth / 8)) - 1).U
+    out.keep := ((BigInt(1) << (dataWidth / 8)) - 1).U
   }
   rd.m_axi :=> m_axi.asFull
 }

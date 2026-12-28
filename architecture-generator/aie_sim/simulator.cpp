@@ -361,6 +361,10 @@ void finish() {
   for (auto &n : nodes)
     for (auto &c : n->in)
       if (c && !c->q.empty() && n->kind != Node::Kernel) fail("words left in " + c->name);
+  for (auto &s : splits) if (s.second.target >= 0) fail("unfinished packet in a split");
+  for (auto &m : merges) if (m.second.source >= 0) fail("unfinished packet in a merge");
+  for (auto &s : streams) if (s.filled) fail("incomplete record on " + s.name);
+  for (auto &m : masters) if (!m.reads.empty() || !m.writes.empty() || !m.responses.empty()) fail("unfinished transaction on " + m.name);
   printf("finished after %lu cycles\n", (unsigned long)now);
   for (auto &n : nodes)
     if (n->kind == Node::Kernel)

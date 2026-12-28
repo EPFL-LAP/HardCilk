@@ -236,10 +236,10 @@ object ConnectivityTemplate {
 		}.toMap
 
 		val sharedOutputs = descriptor.expandedAiePlioSharingGroups.filter(_.direction == "aieToPl")
-          .flatMap(g => g.peIndices.map(i => (g.taskName, i, g.portName))).toSet
+          .flatMap(g => g.peIndices.map(i => (g.taskName, i, descriptor.aieEndpointName(g.subPEName), g.portName))).toSet
 
         val routedConnections = allRoutes.filterNot(r =>
-          sharedOutputs.contains((r.taskName, r.peIndex, r.portType))).flatMap { route =>
+          sharedOutputs.contains((r.taskName, r.peIndex, r.aieEndpointName, r.portType))).flatMap { route =>
 			val task = descriptor.taskDescriptors.find(_.name == route.taskName)
 			val peCount = task.map(_.numProcessingElements).getOrElse(1)
 			val peSuffix = suffixForPe(route.peIndex, peCount)

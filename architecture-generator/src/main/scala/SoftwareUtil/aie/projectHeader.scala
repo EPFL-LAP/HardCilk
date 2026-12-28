@@ -629,7 +629,16 @@ object ProjectHeaderTemplate {
       val portToConsolidatedIndex = mutable.Map[String, Int]()
       var consolidatedIdx = 0
 
-      outputPorts.foreach { port =>
+      // Lanes keep the kernel output order of a project without them: single
+      // outputs, mergedOutputs groups as listed, then memory requests.
+      val kernelOutputs =
+        if (!descriptor.usesLanes) outputPorts
+        else outputPorts.sortBy { port =>
+          val group = descriptor.mergedOutputsOf(u.taskName).indexWhere(_.contains(port))
+          if (rwOutputPorts.contains(port)) Int.MaxValue else group + 1
+        }
+
+      kernelOutputs.foreach { port =>
         if (!groupedOutputSet.contains(port)) {
           // Not in a group, add directly
           consolidatedOutputs += port
@@ -816,7 +825,9 @@ object ProjectHeaderTemplate {
     } else if (portName.startsWith("readStream") && portName.endsWith("Out")) {
       toSupportedPlioBits(128)
     } else if (portName.startsWith("writeSingle") && portName.endsWith("Out")) {
-      toSupportedPlioBits(128)
+      // A record must fill whole PLIO beats: address and data, padded to 64 bits.
+      val record = (64 + extractWidthOrDefault(portName, 64) + 63) / 64 * 64
+      if (record % 128 == 0) 128 else 64
     } else if (portName.startsWith("writeStream") && portName.endsWith("Out")) {
       val dataSize = extractWidthOrDefault(portName, 64)
       val bits = if (dataSize < 64) 64 else 128

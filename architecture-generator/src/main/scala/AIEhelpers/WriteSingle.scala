@@ -57,7 +57,7 @@ class WriteSingle_Basic(cfg: WriteSingle_Config) extends Module {
       out.user := 0.U
     }
     val dataTransform = new e.Transform(fork(), e.SinkBuffer(rd.sourceData, 16)) {
-      out := in(127, 64)
+      out := in(addressWidth + dataWidth - 1, addressWidth)
     }
   }
 

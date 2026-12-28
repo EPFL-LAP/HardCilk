@@ -139,6 +139,9 @@ class AieLanePlan(view: FullSysGenDescriptor) {
     } ++ Option.when(task.generateArgOutWriteBuffer)(("argDataOut", view.argDataOutBundleWidth(task)))
       ++ Option.when(task.generateSpawnNextWriteBuffer)(("spawnNext", view.spawnNextBundleWidth(task))))
 
+    require(!task.generateArgOutWriteBuffer || task.argumentSizeList.distinct.size == 1,
+      s"Task '${task.name}': argDataOut records need one argument size, not ${task.argumentSizeList.distinct.mkString(", ")}")
+
     val names = StreamSplitterPlan.chain(view, task.name)
     val keys = if (names.isEmpty) Vector(task.name) else names
     def sub(key: String): SubPEDescriptor = view.subPEList.getOrElse(key, SubPEDescriptor(task.name))

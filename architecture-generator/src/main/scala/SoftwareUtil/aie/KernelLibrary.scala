@@ -70,10 +70,9 @@ object KernelLibrary {
     private val outputs: Vector[OutStream] = {
       val (reads, others) = e.outputs.partition(_.ports.head.isRw)
       val (merged, single) = others.partition(_.ports.size > 1)
-      val ordered =
-        if (view.usesLanes) others.sortBy(_.ports.map(p => rank(p.name)).min)
-        else single.sortBy(s => rank(s.name)) ++ merged.sortBy(s => view.mergedOutputsOf(e.task).indexOf(s.ports.map(_.name).toList))
-      ordered ++ reads.sortBy(_.name)
+      single.sortBy(s => rank(s.name)) ++
+        merged.sortBy(s => view.mergedOutputsOf(e.task).indexOf(s.ports.map(_.name).toList)) ++
+        reads.sortBy(_.name)
     }
 
     private def isPacket(s: OutStream) = plan.isShared(e, s.name)
@@ -195,7 +194,8 @@ object KernelLibrary {
       val next = Option.when(ports.contains("spawnNext"))(view.spawnNextList.getOrElse(task.name, Nil)).toVector.flatten.map { target =>
         val width = view.taskDescriptors.find(_.name == target).get.widthTask
         val allows = if (task.variableSpawn) 0 else view.spawnList.getOrElse(task.name, Nil).size
-        "// Write a closure, then release `allow` TASKOUTs.\n" +
+        (if (allows > 0) "// Write a closure, then release `allow` TASKOUTs.\n"
+         else "// Write a closure, then release TASKOUTs up to an all-zero record. Send one after the\n// last child of every spawned task type (variableSpawn).\n") +
           bundle(s"${target}_spawn_next", s"${target}_task data", width, allows, view.spawnNextBundleWidth(task))
       }
       (argument ++ next).toVector
