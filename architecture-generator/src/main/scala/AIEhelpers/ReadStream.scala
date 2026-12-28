@@ -95,7 +95,8 @@ class ReadStreamWSplitter_Basic(cfg: ReadStream_Config) extends Module {
   val inner = Module(new ReadStream_Basic(cfg))
   val respBufferCfg = ResponseBufferConfig(
     axiCfg = axiCfg,
-    bufLengthR = 256
+    bufLengthR = 256,
+    useSyncReadMemR = LutOpt.enabled("bram_rbuf")
   )
   val respBuffer = Module(new ResponseBuffer(respBufferCfg))
 
