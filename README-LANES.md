@@ -97,3 +97,8 @@ HardCilk driver. It needs no Xilinx tools.
 
 `prepare_hw.py` assembles a VCK5000 project from the same inputs, and `xrt/simulator.h`
 lets the same test program run on the card.
+Card memory keeps its contents between runs, so the program must initialise its result.
+
+All kernels run in one process in the simulator. A `static` array in a kernel is therefore
+shared by all PEs and lanes there, while every AIE tile has its own. Declare such arrays
+inside the kernel function when `__AIENGINE__` is not defined.

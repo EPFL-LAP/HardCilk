@@ -11,6 +11,8 @@ struct Fib : hardCilkDriver {
   uint32_t n = 12;
   int run_test_bench() override {
     uint64_t closure = memory_->allocateMemFPGA(32, 32);
+    const uint32_t cleared[8] = {};  // card memory keeps the last run's result, which would read as finished
+    memory_->copyToDevice(closure, reinterpret_cast<const uint8_t *>(cleared), sizeof cleared);
     initSystem(std::vector<Task>{{closure + 4, n, {}}}, &written);
     uint64_t start = sim::cycles();
     startSystem();
