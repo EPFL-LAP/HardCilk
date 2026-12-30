@@ -75,6 +75,7 @@ the same hardware as before.
 | `ARGDATAOUT(x)`, `SPAWNNEXT(x)` | write memory, then release `allow` ARGOUTs or TASKOUTs |
 | `READSINGLEOUT(addr)`, `READSINGLEIN(x)` | read one value |
 | `READSTREAMOUT(addr, count)`, `READSTREAMIN(x)` | read a burst, one element per call |
+| `READSTREAMBURST(x, count) { use x; }` | loop over a whole burst; faster, because it does not read TLAST. Do not leave the loop early. A burst can be taken in several loops if all but the last read a multiple of `segmentBeats` elements (default 256 bits) |
 | `WRITESINGLEOUT(addr, data)` | write one value |
 | `FORWARD(x)` | send to the next kernel of the chain, which uses `TASKIN` |
 

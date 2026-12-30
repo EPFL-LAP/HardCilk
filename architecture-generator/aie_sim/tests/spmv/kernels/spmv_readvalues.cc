@@ -4,9 +4,6 @@ HC_KERNEL_spmv_readvalues {
   TASKIN(t)
   FORWARD(t)
   if (t.count) { READSTREAMOUT(t.values + uint64_t(t.begin) * 4, t.count) }
-  for (uint32_t i = 0; i < t.count; ++i) {
-    uint32_t column;
-    READSTREAMIN(column)
-    FORWARD(column)
-  }
+  uint32_t column;
+  READSTREAMBURST(column, t.count) FORWARD(column)
 }

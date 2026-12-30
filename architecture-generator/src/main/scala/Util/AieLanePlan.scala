@@ -95,6 +95,10 @@ class AieLanePlan(view: FullSysGenDescriptor) {
   def isShared(e: Endpoint, portName: String): Boolean =
     groups.exists(g => g.subPEName == e.key && g.portName == portName)
 
+  /** Elements per packet of a shared burst input. */
+  def segmentBeats(e: Endpoint, portName: String): Int =
+    inputGroups.find(g => g.subPEName == e.key && g.portName == portName).get.segmentBeats
+
   /** Words in a tag: one beat of the stream's PLIO. */
   def tagWords(e: Endpoint, stream: OutStream): Int = if (isShared(e, stream.name)) 1 else MergedOutputs.beatBits / 32
 

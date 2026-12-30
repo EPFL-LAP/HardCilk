@@ -112,11 +112,31 @@ object KernelLibrary {
       case _ => port.toUpperCase
     }
 
+    private def burstName(port: String): String = macroName(port).stripSuffix("IN") + "BURST"
+
+    /** The PL cuts a burst into packets of segmentBeats elements, so the end of a packet follows
+      * from the count and TLAST, which is slow to read, is not needed.
+      */
+    private def burstLoop(p: InPort): String = {
+      val read = s"hc::receive<${p.width / 32}>(${p.name}, hc_value)"
+      if (credit(p).isEmpty) s"for (uint32_t hc_n = (hc_count); hc_n && ($read, true); --hc_n)"
+      else {
+        val beats = plan.segmentBeats(e, p.name)
+        s"for (uint32_t hc_left = (hc_count), hc_n; hc_left; ${credit(p).stripSuffix(";")}) " +
+          s"for (hc_n = hc_left < $beats ? hc_left : $beats, hc_left -= hc_n; hc_n && ($read, true); --hc_n)"
+      }
+    }
+
     private def inputMacro(p: InPort): String =
       if (p.streamMode)
         s"""// ${p.name}: next ${p.width}-bit element of the running burst.
-           |#define ${macroName(p.name)}(hc_value) { bool hc_last = hc::receive_element<${p.width / 32}>(${p.name}, hc_value);${
-            if (credit(p).isEmpty) " (void)hc_last;" else s" if (hc_last) { ${credit(p)} }"} }""".stripMargin
+           |#define ${macroName(p.name)}(hc_value) { ${
+            if (credit(p).isEmpty) s"hc::receive<${p.width / 32}>(${p.name}, hc_value);"
+            else s"bool hc_last = hc::receive_element<${p.width / 32}>(${p.name}, hc_value); if (hc_last) { ${credit(p)} }"} }
+           |
+           |// ${p.name}: loop over a whole burst of hc_count elements, faster than reading them one by one.
+           |// ${burstName(p.name)}(x, n) { use x; }   Do not leave the loop early.
+           |#define ${burstName(p.name)}(hc_value, hc_count) ${burstLoop(p)}""".stripMargin
       else
         s"""// ${p.name}: ${p.width} bits.
            |#define ${macroName(p.name)}(hc_value) { hc::receive<${p.width / 32}>(${p.name}, hc_value); ${credit(p)} }""".stripMargin
@@ -320,6 +340,11 @@ object KernelLibrary {
       |#endif
       |}
       |
+      |// Only shared outputs need fences: their packets must not mix, and a credit must follow the read
+      |// that frees the slot. Fences elsewhere would keep the compiler from pipelining loops.
+      |inline void fence_for(output_stream_uint32 *) {}
+      |inline void fence_for(output_pktstream *) { fence(); }
+      |
       |// A shared PLIO carries packets: header, record, TLAST.
       |inline void open(output_stream_uint32 *) {}
       |inline void open(output_pktstream *out) { writeHeader(out, 0, getPacketid(out, 0)); }
@@ -349,7 +374,6 @@ object KernelLibrary {
       |  bits_of<T> b;
       |  each_word<0, Words>::read(in, b.word);
       |  value = b.value;
-      |  fence();
       |}
       |
       |/** Receives one element of a burst. True when it ends a packet, and so a receive slot. */
@@ -373,7 +397,7 @@ object KernelLibrary {
       |  constexpr unsigned padding = TagWords ? (TagWords - Words % TagWords) % TagWords : 0;
       |  bits_of<T> b;
       |  b.value = value;
-      |  fence();
+      |  fence_for(out);
       |  open(out);
       |  if (Tag >= 0) {
       |    ::writeincr(out, uint32_t(Tag), false);
@@ -381,11 +405,12 @@ object KernelLibrary {
       |  }
       |  each_word<0, Words>::write(out, b.word, padding == 0);
       |  if (padding) zeros(out, padding, true);
-      |  fence();
+      |  fence_for(out);
       |}
       |
       |/** Tells the PL that a receive slot is free again: a tag without payload. */
       |template <int Tag, unsigned TagWords, class S> inline void send_credit(S *out) {
+      |  fence();
       |  open(out);
       |  ::writeincr(out, uint32_t(Tag), TagWords == 1);
       |  if (TagWords > 1) zeros(out, TagWords - 1, true);
